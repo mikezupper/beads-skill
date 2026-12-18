@@ -9,11 +9,11 @@
 [![Last commit](https://img.shields.io/github/last-commit/mikezupper/beads-skill)](https://github.com/mikezupper/beads-skill/commits/main)
 [![Commit activity](https://img.shields.io/github/commit-activity/m/mikezupper/beads-skill)](https://github.com/mikezupper/beads-skill/pulse)
 
-[![beads](https://img.shields.io/badge/beads-v1.2.2-2e8555)](https://github.com/gastownhall/beads/releases)
+[![beads](https://img.shields.io/badge/beads-v1.4.0-2e8555)](https://github.com/gastownhall/beads/releases)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-skill-d97757)](https://claude.com/claude-code)
 [![Codex](https://img.shields.io/badge/Codex-compatible-000000)](https://developers.openai.com/codex)
 [![MCP](https://img.shields.io/badge/MCP-documented-6f42c1)](https://modelcontextprotocol.io)
-[![Docs](https://img.shields.io/badge/docs-13_files_·_5.9k_lines-informational)](skills/beads/)
+[![Docs](https://img.shields.io/badge/docs-13_files_·_6.3k_lines-informational)](skills/beads/)
 
 [![Stars](https://img.shields.io/github/stars/mikezupper/beads-skill?style=flat)](https://github.com/mikezupper/beads-skill/stargazers)
 [![Forks](https://img.shields.io/github/forks/mikezupper/beads-skill?style=flat)](https://github.com/mikezupper/beads-skill/network/members)
@@ -101,19 +101,19 @@ dependencies, and `bd ready` computes the claimable frontier so the *graph*
 decides what is workable next, not a human dispatcher or a half-remembered
 conversation.
 
-Beads also has a **109-command CLI**, six storage/sync concepts, a workflow
+Beads also has a **121-command CLI**, six storage/sync concepts, a workflow
 engine (formulas → protos → molecules → wisps → gates), multi-repo routing,
-federation, and roughly **1 MB of documentation across 182 files**. An agent
+federation, and roughly **2 MB of documentation across 200-odd files**. An agent
 cannot hold that, and the guidance it needs most — *never run `bd edit`, get
 the dependency direction right, close what you finish* — is scattered across
 pages written for humans.
 
 This repository is that corpus distilled into an agent skill:
 
-- **A lean entry point.** `SKILL.md` is ~260 lines: 12 hard rules, the session
+- **A lean entry point.** `SKILL.md` is ~275 lines: 12 hard rules, the session
   loop as runnable bash, the 20 commands that cover ~95% of agent work, and a
   routing table. That is what loads on trigger.
-- **Exhaustive references behind it.** Twelve files, ~5,600 lines, opened only
+- **Exhaustive references behind it.** Twelve files, ~6,100 lines, opened only
   when needed. Every `bd init` flag, every config key, every recovery runbook.
 - **Verified against a real binary, not just the docs.** Upstream's prose has
   drifted from what ships; see [known drift](#version-pin-and-known-upstream-drift).
@@ -125,12 +125,12 @@ This repository is that corpus distilled into an agent skill:
 
 Beads ships its own. It is good, and it is **stale**: its frontmatter declares
 `version: 0.60.0` and its own validation section warns *"if `bd --version`
-reports newer than 0.60.0, this skill may be stale."* Current beads is 1.2.2,
+reports newer than 0.60.0, this skill may be stale."* Current beads is 1.4.0,
 and the drift shows — it points at `bd pour`, `bd wisp`, and `bd agent`, none
 of which exist anymore (they became `bd mol pour` / `bd mol wisp`).
 
 It also **permits `TodoWrite`** for single-session work, devoting a 17 KB
-reference to the bd-vs-TodoWrite decision — while `bd prime` on 1.2.2 states
+reference to the bd-vs-TodoWrite decision — while `bd prime` on 1.4.0 states
 plainly: *"Prohibited: Do NOT use TodoWrite, TaskCreate, or markdown files for
 task tracking."* This skill follows `bd prime`.
 
@@ -143,7 +143,7 @@ Full side-by-side in [Comparison](#comparison-with-upstreams-own-skills).
 ```
 beads-skill/
 ├── skills/beads/
-│   ├── SKILL.md                          # ~260 lines — the operating manual
+│   ├── SKILL.md                          # ~275 lines — the operating manual
 │   └── references/
 │       ├── 01-installation-and-init.md   # install, every bd init flag, storage modes, upgrade
 │       ├── 02-core-concepts.md           # bead anatomy, fields, types, IDs, labels, metadata
@@ -217,20 +217,26 @@ the routing table.
 ## Install order vs. `bd init`
 
 `bd init` installs agent instructions by default, **including a skill of its
-own named `beads`**. Verified on bd 1.2.2, a default `bd init --quiet` writes:
+own named `beads`**. Verified on bd 1.4.0, a default `bd init --quiet` writes:
 
 ```
-.beads/…                          the database and hooks
+.beads/…                          the database and git hooks (.beads/hooks/)
 AGENTS.md · CLAUDE.md             managed beads sections
 .claude/settings.json             SessionStart hook → bd prime
 .codex/config.toml · hooks.json   Codex hook lifecycle
+.cursor/hooks.json · rules/beads.mdc   Cursor hooks and rule
 .agents/skills/beads/SKILL.md     ← upstream's ~2 KB beads skill
+.agents/skills/beads/agents/openai.yaml
 ```
+
+…and then **commits all of it** (`bd init: initialize beads issue tracking`),
+unless `--stealth`.
 
 | Harness | Skill path | Collides? |
 |---|---|---|
 | **Claude Code** | `.claude/skills/`, `~/.claude/skills/` | **No** — `bd init` writes a *hook*, never a skill |
 | **Codex** | `.agents/skills/` | **Yes** — same skill name |
+| **Cursor** | `.agents/skills/` (shared with Codex) | **Yes** — same file |
 
 **Installing first does not protect you.** Verified: `bd init` overwrites an
 existing `.agents/skills/beads/SKILL.md` silently — no prompt, no backup. The
@@ -247,15 +253,16 @@ mkdir -p .agents/skills && cp -r /path/to/beads-skill/skills/beads .agents/skill
 # then add .codex/hooks.json + [features] hooks = true
 # exact file: skills/beads/references/10-harness-integration.md §4
 
-# Already initialized — remove upstream's stub first
-bd setup codex --remove
-cp -r /path/to/beads-skill/skills/beads .agents/skills/
+# Already initialized — remove upstream's stub first. Both integrations share
+# the skill, so `bd setup codex --remove` alone keeps it for Cursor.
+bd setup cursor --remove && bd setup codex --remove
+mkdir -p .agents/skills && cp -r /path/to/beads-skill/skills/beads .agents/skills/
 ```
 
-`--skip-agents` also suppresses `.codex/hooks.json`, so you lose the `bd prime`
-injection until you add it back. A later `bd setup codex` or `bd init` re-run
-clobbers the skill again — re-copy after any beads setup command, and check
-with:
+`--skip-agents` skips all generated agent files (`AGENTS.md` and the Claude,
+Codex, and Cursor setup), so you lose the `bd prime` injection until you add it
+back. A later `bd setup codex`, `bd setup cursor`, or `bd init` re-run clobbers
+the skill again — re-copy after any beads setup command, and check with:
 
 ```bash
 head -3 .agents/skills/beads/SKILL.md
@@ -304,7 +311,7 @@ bd setup claude          # SessionStart hook → bd prime --hook-json
 bd setup codex           # Codex hook lifecycle (+ upstream's stub skill)
 bd config set prime.max-memories 20             # bound the memory section
 bd config set prime.max-memory-chars 4000
-# .beads/PRIME.md replaces bd prime's output entirely; seed it with:
+# .beads/PRIME.md replaces bd prime's workflow text (memories are still appended); seed it with:
 bd prime --export > .beads/PRIME.md
 ```
 
@@ -372,7 +379,7 @@ git submodule update --init --depth 1 beads
 ./scripts/update-beads.sh
 
 # Or pin to a specific release
-./scripts/update-beads.sh v1.2.2
+./scripts/update-beads.sh v1.4.0
 ```
 
 `update-beads.sh` fetches upstream, checks out the requested ref, applies the
@@ -446,19 +453,24 @@ the submodule nor a `bd` install.
 ## Version pin and known upstream drift
 
 [`BEADS_VERSION.md`](BEADS_VERSION.md) records exactly what the skill was
-written against. At the time of writing: submodule `7505e173f`
-(`v1.2.1-9-g7505e173f`), docs CLI pin `v1.2.2`, binary `bd 1.2.2`.
+written against. At the time of writing: submodule `d021f43ba` (upstream
+`main`, 153 commits past the `v1.4.0` tag), docs CLI pin `v1.4.0`, binary
+`bd 1.4.0`. The skill documents the 1.4.0 release, not unreleased `main`.
 
-Places where upstream's prose disagrees with what ships — **the skill follows
-the binary**:
+Places where upstream's prose or help text disagrees with what ships — **the
+skill follows the binary**:
 
-| Upstream says | Reality on 1.2.2 |
+| Upstream says | Reality on 1.4.0 |
 |---|---|
-| `hash-ids.md`: minimum hash length is 4 | **3** (matches `configuration.md` and the binary) |
-| `issues.md`: five issue types | **Nine** built-ins — adds `decision`, `spike`, `story`, `milestone` |
-| `cli-reference/index.md`: 108 commands | `bd --help` lists **109** |
-| `docs/index.md`: "docs are for the 1.1.0 release" | CLI docs are pinned to v1.2.2 |
-| `bd sync`, `bd events`, `bd serve`, `bd reclaim`, `bd unclaim`, `bd heartbeat` | **Not in the 1.2.2 binary.** Registered in `cmd/bd/*.go` on `main`, so they should ship later. Every affected section is marked. |
+| `issues.md`: five issue types | **Nine** built-in work types — adds `decision`, `spike`, `story`, `milestone` |
+| `upgrading.md`: the database "auto-migrates" | Every command is refused on an unmigrated database until you consent with `bd migrate schema` |
+| `bucket-federation.md`: two replicas editing one bead conflict | Edits auto-merge; the same field resolves last-write-wins |
+| `bd prime`: `bd preflight` is "lint, stale, orphans" | `bd preflight` runs Go test / lint / format checks; the bundle is `bd doctor --check=conventions` |
+| `bd diff --help`: `bd diff HEAD~5 HEAD` | `~` is rejected; use branch names or commit hashes |
+| `bd batch --help`: `bd list --status stale -q \| …` | `stale` is not a status, and column 1 is an icon, not the ID |
+| Docs: `BD_DEBUG_RPC`, `BD_DEBUG_SYNC`, `BD_DEBUG_FRESHNESS` | Nothing reads them; only `BD_DEBUG` and `BD_DEBUG_ROUTING` |
+
+The full list is in [`BEADS_VERSION.md`](BEADS_VERSION.md).
 
 ---
 
@@ -476,7 +488,7 @@ against disposable workspaces:
 - Which commands exist
 - What `bd init` writes, with and without `--skip-agents`
 - Whether `bd init` overwrites a pre-installed skill (**it does**)
-- Whether `bd setup codex --remove` cleans up (**it does**)
+- Whether `bd setup codex --remove` cleans up (**only once `bd setup cursor --remove` has run too**)
 
 > **A testing gotcha worth knowing:** `bd help <unknown>` prints *"Unknown help
 > topic"* and still **exits 0**, so `bd help foo && echo exists` is a false
@@ -499,8 +511,8 @@ Against the official skill:
 
 | | Upstream's | This one |
 |---|---|---|
-| Declared bd version | 0.60.0 (self-flags stale above that) | 1.2.2, pinned and recorded |
-| Size | 4.8 KB + 137 KB resources | ~11 KB + ~180 KB references |
+| Declared bd version | 0.60.0 (self-flags stale above that) | 1.4.0, pinned and recorded |
+| Size | 4.8 KB + 137 KB resources | ~15 KB + ~240 KB references |
 | Stale commands | `bd pour`, `bd wisp`, `bd agent` | verified against the binary |
 | TodoWrite | permitted for single-session work | prohibited, per `bd prime` |
 | Drift strategy | defers to `bd prime` (drifts slowly) | pinned + a refresh script (needs upkeep) |

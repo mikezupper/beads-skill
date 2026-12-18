@@ -24,9 +24,11 @@ which would expose them and trip secret scanning.
 `config.yaml` is searched in this order, later files overriding earlier:
 
 1. `~/.beads/config.yaml` (legacy user-level, lowest)
-2. `~/.config/bd/config.yaml` (user-level; this exact path is checked on every platform)
-3. `<repo>/.beads/config.yaml` (project-level, walked up from cwd)
-4. `$BEADS_DIR/config.yaml` (highest, when `BEADS_DIR` points elsewhere)
+2. the OS-native user config dir's `bd/config.yaml` (where that differs from 3)
+3. `~/.config/bd/config.yaml` (user-level; this exact path is checked on every platform)
+4. `<repo>/.beads/config.yaml` (project-level, walked up from cwd)
+5. `$BEADS_DIR/config.yaml` (highest; when `BEADS_DIR` points at a different
+   workspace, the cwd project's file is not merged at all)
 
 `.beads/config.local.yaml` is merged in last, for machine-specific overrides
 that should not be committed.
@@ -67,18 +69,24 @@ for your own keys.
 ## 4. YAML-only keys (read before the database opens)
 
 Namespaces routed to YAML: `routing.*`, `sync.*`, `git.*`, `directory.*`,
-`repos.*`, `external_projects.*`, `validation.*`, `hierarchy.*`, `ai.*`,
-`backup.*`, `export.*`, `dolt.*`, `federation.*`, `metrics.*`, `list.*`.
+`repos.*`, `external_projects.*`, `validation.*`, `lint.*`, `hierarchy.*`,
+`ai.*`, `backup.*`, `export.*`, `dolt.*`, `federation.*`, `metrics.*`,
+`list.*`, `audit.*`, `storage-class.*`.
 
-Plus: `no-db`, `json`, `db`, `actor`, `identity`, `no-push`, `no-git-ops`,
-`agent.profile`, `create.require-description`, `import.auto`, `import.path`,
-`prime.max-memories`, `prime.max-memory-chars`, and the secret keys
-`github.token`, `gitlab.token`, `jira.api_token`, `ado.pat`, `linear.api_key`,
+Plus: `no-db`, `json`, `db`, `actor`, `identity`, `node_id`, `no-push`,
+`no-git-ops`, `agent.profile`, `create.require-description`, `import.auto`,
+`import.path`, `prime.max-memories`, `prime.max-memory-chars`,
+`prime.disabled`, `memories.budget-chars`, the `events-journal*` keys,
+`mail.delegate`, and the secret keys `github.token`, `gitlab.token`,
+`jira.api_token`, `ado.pat`, `notion.token`, `linear.api_key`,
 `linear.oauth_client_id`, `linear.oauth_client_secret`.
 
-Any key containing `api_key`, `api-key`, `secret`, `token`, or `password` is
-treated as a secret and **refused on a git-tracked `config.yaml`** unless you
-pass `--force-git-tracked`. Prefer environment variables.
+Any YAML-routed key containing `api_key`, `api-key`, `secret`, `token`, or
+`password` (among other credential-looking spellings) is treated as a secret
+and **refused on a git-tracked `config.yaml`** unless you pass
+`--force-git-tracked`. `bd init` commits `.beads/config.yaml`, so in a normally
+initialized repo that refusal is the default outcome. Prefer environment
+variables.
 
 ---
 
@@ -89,13 +97,15 @@ pass `--force-git-tracked`. Prefer environment variables.
 | `json` | `--json` | `BD_JSON` | false | JSON output everywhere |
 | `db` | `--db` | `BD_DB` | auto-discover | Database path |
 | `actor` | `--actor` | `BEADS_ACTOR` | git `user.name` | Audit-trail actor |
-| `identity` | `--identity` | `BEADS_IDENTITY` | git user / hostname | Sender identity for `bd mail` |
-| `no-push` | `--no-push` | `BD_NO_PUSH` | false | Skip pushing in `bd dolt push` |
+| `identity` | — | `BEADS_IDENTITY` | git user / hostname | Sender identity for `bd mail` |
+| `mail.delegate` | — | — | unset | Command `bd mail` delegates to (e.g. `gt mail`). **User-global only**: `bd config set` writes it to `~/.config/bd/config.yaml`, never the project or database |
+| `no-push` | — | `BD_NO_PUSH` | false | Skip pushing in `bd dolt push` |
 | `no-git-ops` | — | — | false | No git commands in the `bd prime` close protocol |
 | `agent.profile` | — | `BD_AGENT_PROFILE` | `conservative` | Agent git authority (see §6) |
 | `prime.max-memories` | `--max-memories` | `BD_PRIME_MAX_MEMORIES` | 0 (unlimited) | Cap memories injected by `bd prime` |
 | `prime.max-memory-chars` | `--max-memory-chars` | `BD_PRIME_MAX_MEMORY_CHARS` | 0 | Byte cap, at whole-memory boundaries |
-| `dolt.auto-commit` | `--dolt-auto-commit` | `BD_DOLT_AUTO_COMMIT` | on (embedded) / off (server) | Dolt history commit per write |
+| `prime.disabled` | — | `BD_PRIME_DISABLED` | false | `bd prime` prints nothing (hosts that brief the agent themselves) |
+| `dolt.auto-commit` | `--dolt-auto-commit` | `BD_DOLT_AUTO_COMMIT` | on (both modes) | Dolt history commit per write: `on`, `off`, or `batch` (defer to `bd dolt commit`) |
 | `dolt.auto-push` | — | `BD_DOLT_AUTO_PUSH` | false | Auto-push after writes (opt-in) |
 | `dolt.auto-push-interval` | — | `BD_DOLT_AUTO_PUSH_INTERVAL` | 5m | Debounce |
 | `dolt.auto-push-timeout` | — | `BD_DOLT_AUTO_PUSH_TIMEOUT` | 30s | Bound one attempt |
@@ -110,9 +120,10 @@ pass `--force-git-tracked`. Prefer environment variables.
 | `validation.on-close` | — | `BD_VALIDATION_ON_CLOSE` | none | Same |
 | `validation.on-sync` | — | `BD_VALIDATION_ON_SYNC` | none | Same |
 | `validation.metadata.mode` | — | — | none | Metadata schema validation |
-| `hierarchy.max-depth` | — | — | 3 | Hierarchical ID nesting |
-| `backup.enabled` | — | `BD_BACKUP_ENABLED` | false | Periodic Dolt-native backup |
+| `hierarchy.max-depth` | — | — | 3 | Hierarchical ID nesting (not enforced on create in 1.4.0) |
+| `backup.enabled` | — | `BD_BACKUP_ENABLED` | auto | Periodic Dolt-native backup. Unset = on in embedded mode when a git remote exists, off otherwise and in server modes; `bd config get backup.enabled` shows the effective value |
 | `backup.interval` | — | `BD_BACKUP_INTERVAL` | 15m | Throttle |
+| `backup.size-cap-mb` | — | — | 2048 | Auto-backup pauses above this size (0 = off) |
 | `backup.git-repo` | — | `BD_BACKUP_GIT_REPO` | none | Backup into this repo's `backup/` |
 | `backup.git-push` | — | — | false | Auto-push the backup repo |
 | `export.auto` | — | — | false | Refresh `.beads/issues.jsonl` after writes |
@@ -121,7 +132,7 @@ pass `--force-git-tracked`. Prefer environment variables.
 | `export.git-add` | — | — | false | `git add` the export |
 | `import.auto` | — | `BD_IMPORT_AUTO` | true | Master switch for implicit JSONL imports (hook fallback + empty-DB recovery) |
 | `import.path` | — | — | `issues.jsonl` | Relative to `.beads/` |
-| `list.limit` | `-n/--limit` | `BD_LIST_LIMIT` | 50 | Default `bd list` cap |
+| `list.limit` | `-n/--limit` | `BD_LIST_LIMIT` | 50 | Default `bd list` cap. When not configured: unlimited when piped, 20 in agent mode at a terminal, else 50 |
 | `routing.*` | — | — | see 07 | Multi-repo routing |
 | `repos.primary` / `repos.additional` | — | — | unset | Hydration sources |
 | `directory.labels` | — | — | {} | Map directory patterns → labels (monorepos) |
@@ -134,12 +145,14 @@ pass `--force-git-tracked`. Prefer environment variables.
 | `output.title-length` | — | — | 255 | Title width in feedback (0 hides) |
 | `agents.file` | — | — | `AGENTS.md` | Agent instructions filename |
 | `ai.model` | — | `BD_AI_MODEL` | `claude-haiku-4-5-20251001` | Model for AI-assisted features |
-| `events-journal*` | — | `BD_EVENTS_JOURNAL*` | off / 7d / 100000 / auto | Ships with `bd events`, which is **not in 1.2.2** — see `12-json-and-scripting.md` |
+| `events-journal`, `-retain-days`, `-retain-rows`, `-auto-prune` | — | `BD_EVENTS_JOURNAL*` | false / 7 / 100000 / true | Durable mutation journal read by `bd events` — see `12-json-and-scripting.md` |
+| `audit.enabled` | — | `BD_AUDIT_ENABLED` | false | Required for `bd audit record` |
 | `node_id` | — | `BEADS_NODE_ID` | unset | Replica identity — **user-global only**, never commit |
 
 `output.title-length` and `agents.file` are functionally tool-level but
 `bd config set` writes them to the database; they are read from `config.yaml`
-when set there directly.
+when set there directly. `bd config set agents.file …` also prints a "not a
+recognized config key" warning; the value is stored regardless.
 
 ---
 
@@ -178,11 +191,10 @@ merely because a remote exists.
 | `types.custom` | Comma-separated custom issue types |
 | `types.infra` | Types routed to the wisps table instead of the versioned issues table |
 | `compact_tier1_days` / `compact_tier2_days` | Compaction age thresholds (30 / 90) |
-| `issue_id_mode` | `hash` (default) or `counter` |
+| `issue_id_mode` | `hash` (default) or `counter`. `bd config set issue_id_mode counter` works but warns the key is unrecognized |
 | `min_hash_length` / `max_hash_length` | Adaptive ID bounds (3 / 8) |
 | `max_collision_prob` | Collision tolerance (0.25) |
-| `doctor.suppress.<slug>` | Suppress a specific `bd doctor` **warning** |
-| `mail.delegate` | Command `bd mail` delegates to (e.g. `gt mail`) |
+| `doctor.suppress.<slug>` | Suppress a specific `bd doctor` **warning** (full `bd doctor` runs in server mode only) |
 
 The issue prefix (`issue_prefix`) is **not** settable here — use
 `bd init --prefix`, `bd bootstrap`, or `bd rename-prefix`.
@@ -191,7 +203,7 @@ The issue prefix (`issue_prefix`) is **not** settable here — use
 
 ```bash
 bd config set status.custom "in_review:active,qa_testing:wip,on_hold:frozen,archived:done"
-bd config set types.custom  "agent,molecule,event"
+bd config set types.custom  "agent,review"
 bd statuses && bd types
 ```
 
@@ -253,10 +265,14 @@ Commonly used:
 | `BD_NON_INTERACTIVE` | Disable prompts (also implied by no TTY or `CI=true`) |
 | `BD_NO_PAGER` / `BD_PAGER` | Pager behaviour |
 | `BD_DEBUG` | Debug logging |
-| `BD_DEBUG_RPC` / `_SYNC` / `_ROUTING` / `_FRESHNESS` | Subsystem debug |
+| `BD_DEBUG_ROUTING` | Routing / multi-repo resolution debug |
 | `BD_JSON_ENVELOPE` | Opt into the v2 JSON envelope |
+| `BD_ALLOW_MIGRATE=1` | Scripted consent to apply pending schema migrations (interactive form: `bd migrate schema`) |
 | `BD_SMART_GATE=0` | Make the remote-migrate gate block unconditionally |
-| `BD_ALLOW_REMOTE_MIGRATE=1` | Declare this clone the designated migrator |
+| `BD_ALLOW_REMOTE_MIGRATE=1` | Declare this clone the designated migrator (also counts as migration consent) |
+| `BD_NO_REMOTE_ADOPT=1` | Never derive a Dolt remote from git origin in `bd dolt push` / `bd sync` |
+| `BD_PRIME_DISABLED` | Make `bd prime` print nothing |
+| `BD_AUDIT_ENABLED` | Enable `bd audit record` |
 | `BD_EVENTS_JOURNAL*` | Events journal switches |
 | `BEADS_NODE_ID` | Replica identity for lease reclaim |
 | `BEADS_HOOK_TIMEOUT` | Git hook deadline in seconds (default 300) |
@@ -305,7 +321,7 @@ the file is group/world readable.
 - Tokens and API keys are **never** stored in the Dolt database.
 - `bd config set` routes secret keys to the local `config.yaml`.
 - Writing a secret to a **git-tracked** `config.yaml` is refused without
-  `--force-git-tracked`.
+  `--force-git-tracked` — and `bd init` commits that file.
 - Environment variables are the safer default.
 - `bd init` writes `.beads/.gitignore` covering the database directories,
   runtime files, push state, and the federation credential key.
@@ -392,7 +408,7 @@ bd config set ado.org myorg && bd config set ado.project MyProject
 export AZURE_DEVOPS_PAT=...
 
 # Notion
-bd config set notion.token <token>           # or NOTION_TOKEN
+export NOTION_TOKEN=...                      # bd config set notion.token is refused on a tracked config.yaml
 bd notion init --parent <page-id>            # or: bd notion connect --url <url>
 bd notion status --json
 ```

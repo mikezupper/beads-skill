@@ -43,7 +43,7 @@ These are non-negotiable in a beads project. Violating them silently loses work.
    normally do this for you; if you are unsure whether it ran, run it.
 4. **Never run `bd edit`.** It opens `$EDITOR` and hangs a non-interactive
    agent forever. Same for `bd create-form`. Use `bd update --description=…`,
-   `--notes=…`, `bd note`, or `--body-file`.
+   `--append-notes=…`, `bd note`, or `--body-file`.
 5. **Use `--json` for anything you parse.** Human output is a rendering, not an
    API. `bd list --json`, `bd show <id> --json`, `bd ready --json`.
 6. **Every bead gets a real description.** "Fix auth bug" tells a future agent
@@ -80,7 +80,7 @@ bd list --status in_progress   # what was already claimed (possibly by you)
 
 # 2. PICK — claim atomically so two agents can't take the same bead
 bd show bd-a1b2 --json         # read the whole bead before starting
-bd update bd-a1b2 --claim      # sets assignee=you AND status=in_progress
+bd update bd-a1b2 --claim      # sets assignee=you AND status=in_progress (5-min lease)
 #   or, self-service in one shot:
 bd ready --claim --json
 
@@ -118,18 +118,24 @@ bd create "Migrate existing users" -p 1 --parent "$EPIC" -d "…"   # → $EPIC.
 bd dep add "$EPIC.2" "$EPIC.1"     # endpoints NEED the schema
 bd dep add "$EPIC.3" "$EPIC.2"     # migration NEEDS the endpoints
 
-bd dep tree "$EPIC"                # verify the shape
+bd dep tree "$EPIC" --direction up # verify the shape (default direction shows only the epic)
 bd ready --parent "$EPIC"          # only .1 should be ready
 ```
 
 Children of an epic are **parallel by default**. Numbering them "Step 1/2/3"
 creates no ordering — only `bd dep add` does.
 
+**Claims carry a lease.** `--claim` stamps `lease_expires_at` five minutes out.
+Nothing happens when it lapses unless a supervisor runs `bd reclaim`, which
+returns stale claims to `open`. In a supervised multi-agent setup, keep a long
+claim alive with `bd heartbeat <id>`; give one up with `bd unclaim <id>`
+(details in `references/07-multi-agent.md`).
+
 ---
 
 ## Command surface you actually need
 
-`bd --help` lists 109 top-level commands on 1.2.2. These cover ~95% of
+`bd --help` lists 121 top-level commands on 1.4.0. These cover ~95% of
 agent work.
 
 | Command | Use it for |
@@ -138,12 +144,13 @@ agent work.
 | `bd ready [--json] [--claim]` | The claimable frontier. Add `--explain` to see why. |
 | `bd blocked` | What is stuck, and on what. |
 | `bd create "<title>" -t <type> -p <n> -d "<desc>"` | New bead. |
-| `bd q "<title>"` | Quick capture; prints only the ID. Takes only `-t`, `-p`, `-l`. |
+| `bd q "<title>"` | Quick capture; prints only the ID. Takes only `-t`, `-p`, `-l`, `--parent` — no description. |
 | `bd create … --silent` | Prints only the ID **and** takes `-d`, `--parent`, `--deps`: use it to capture IDs in scripts. |
 | `bd show <id> [--json] [--long]` | Full bead: fields, deps, counts. |
-| `bd list --status open --json` | Filtered listing (50 rows by default). |
-| `bd search "<text>"` | Find by title/ID before creating a duplicate. |
+| `bd list --status open --json` | Filtered listing. Terminal output is capped (20 rows in agent mode, else 50); piped output is not. `--limit 0` = all. |
+| `bd search "<text>"` | Find by title/ID (closed beads included) before creating a duplicate. |
 | `bd update <id> --claim` | Atomic claim (assignee + in_progress). |
+| `bd unclaim <id>` | Release your claim (clears assignee, back to `open`). |
 | `bd update <id> --priority 0 --add-label urgent` | Field edits, no editor. |
 | `bd close <id...> --reason "…"` | Finish work. Accepts several IDs. |
 | `bd note <id> "<text>"` | Append to notes (progress, findings). |
@@ -153,13 +160,13 @@ agent work.
 | `bd label add <id> <label>` | Cross-cutting tagging. |
 | `bd remember "<insight>"` | Project memory that `bd prime` re-injects. |
 | `bd status` (alias `bd stats`) | Counts, ready work, recent activity. |
-| `bd doctor` | Health check. `--fix` only after backing up. |
-| `bd dolt push` / `bd dolt pull` | Cross-machine sync. |
+| `bd doctor` | Health check — **server mode only**; `--fix` only after backing up. In embedded mode (the default) it prints a notice and exits 0; only `bd doctor --check=conventions\|artifacts\|pollution` run. |
+| `bd dolt push` / `bd dolt pull` | Cross-machine sync. `bd sync` does pull → conflict check → push in one step. |
 
-Priorities are **0–4, numeric**: 0 critical, 1 high, 2 medium (default), 3 low,
-4 backlog. Never pass "high"/"medium"/"low".
+Priorities are **0–4, numeric** (`P0`–`P4` also accepted): 0 critical, 1 high,
+2 medium (default), 3 low, 4 backlog. Never pass "high"/"medium"/"low".
 
-Built-in types on 1.2.2: `task` (default), `bug`, `feature`, `chore`, `epic`,
+Built-in work types: `task` (default), `bug`, `feature`, `chore`, `epic`,
 `decision`, `spike`, `story`, `milestone`. Extra types need
 `bd config set types.custom "…"`.
 
@@ -175,7 +182,7 @@ Only `active` statuses appear in `bd ready`.
 |---|---|---|
 | `blocks` *(default)* | **yes** | Hard ordering: blocker must close first. |
 | `parent-child` | indirectly | Epic/subtask; a blocked parent blocks children. |
-| `conditional-blocks` | yes | Runs only if the other side failed. |
+| `conditional-blocks` | yes | Meant for run-on-failure paths, but readiness treats it like `blocks`: the dependent is ready once the other side closes, for any reason. |
 | `waits-for` | yes | Waits for all/any of another bead's children. |
 | `discovered-from` | no | Provenance: found while doing that. |
 | `related`, `tracks`, `caused-by`, `validates`, `supersedes` | no | Annotations. |
@@ -198,8 +205,9 @@ bd ready                            # if nothing was claimed, start fresh here
 ```
 
 If a bead was claimed but the work never happened, either continue it or
-release it: `bd update <id> --status open` and clear the assignee with
-`bd assign <id> ""`.
+release it with `bd unclaim <id>`. Do not hand-roll the release:
+`bd update <id> --status open` leaves the assignee set, so nobody else can
+claim it.
 
 This is *why* every bead needs a description and running notes: the bead is
 the memory. Add `bd remember "…"` for facts that outlive a single bead
@@ -214,15 +222,16 @@ the memory. Add `bd remember "…"` for facts that outlive a single bead
 | `bd edit <id>` (opens vim, hangs) | `bd update <id> --description=…` / `bd note` |
 | `bd create-form` | `bd create` with flags |
 | Parsing human output with grep | `--json` + `jq` |
-| `-s open -s closed` (repeats overwrite) | `--status open,closed` |
+| `bd update <id> --notes "…"` on a bead that has notes (refused without `--force`) | `bd update <id> --append-notes "…"` or `bd note` |
+| `bd close` / `bd update` with no ID (errors outside an interactive terminal) | always pass the ID |
 | `bd import`/`bd export` as sync | `bd dolt push` / `bd dolt pull` |
 | Committing `.beads/embeddeddolt/` | It is gitignored by `bd init`; keep it so |
 | `dolt sql-server` / `dolt remote add` by hand | `bd dolt start` / `bd dolt remote add` |
-| Deleting `.dolt/noms/LOCK` to fix a lock | `bd dolt stop`, then `bd doctor` |
+| Deleting `.dolt/noms/LOCK` to fix a lock | server mode: `bd dolt stop`, then `bd doctor`; either mode: see reference 11 |
 | Creating a near-duplicate bead | `bd search "<title>"` first |
-| `bd q "…" -d "…"` or `bd q … --parent` (both rejected) | `ID=$(bd create "…" -d "…" --parent <id> --silent)` |
-| Closing an epic's last child and walking away | epics stay open: `bd epic close-eligible` |
-| `bd doctor --fix` on a hunch | back up `.beads/`, `bd doctor --dry-run`, then fix |
+| `bd q "…" -d "…"` (rejected; `bd q` cannot set a description) | `ID=$(bd create "…" -d "…" --parent <id> --silent)` |
+| Closing an epic's last child and walking away | hand-built epics stay open: `bd epic close-eligible` |
+| `bd doctor --fix` on a hunch (server mode) | back up `.beads/`, `bd doctor --dry-run`, then fix |
 | Marking work done with unclosed beads | run the close protocol from `bd prime` |
 
 ---

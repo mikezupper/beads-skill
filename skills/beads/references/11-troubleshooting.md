@@ -10,7 +10,7 @@ or a Dolt server that is not where you think it is.
 
 ```bash
 bd where            # WHICH .beads is actually active (redirects, BEADS_DIR)
-bd doctor           # health: schema, migrations, hooks, gitignore, cycles
+bd doctor           # SERVER MODE ONLY: schema, migrations, hooks, gitignore, cycles
 bd status           # counts, ready work, recent activity
 bd ping             # can bd reach its database at all?
 bd context --json   # backend identity WITHOUT opening the database
@@ -20,7 +20,16 @@ bd version
 
 `bd context` is the one that still works when the database will not open.
 
-Before any `--fix`:
+**`bd doctor` is server-mode only.** In embedded mode (the default) plain
+`bd doctor` and its `--fix`, `--dry-run`, `--agent`, `--deep`, `--server`,
+`--perf`, `--migration`, `-o` and `--check validate` forms print a
+"not yet supported in embedded mode" notice and exit 0 without checking or
+changing anything. What does run there: `bd doctor --check=artifacts`,
+`--check=conventions`, `--check=pollution`, and `--check-health` (hooks). For
+everything else in embedded mode, use the other commands above plus
+`bd dolt status`, `bd hooks list`, `bd dep cycles`, and `bd recompute-blocked`.
+
+Before any `--fix` (server mode):
 
 ```bash
 cp -r .beads .beads.backup
@@ -34,22 +43,26 @@ reason. Read the dry-run output.
 
 ### `bd doctor` modes
 
+Server mode, except the three `--check` modes marked embedded-OK:
+
 ```bash
 bd doctor --agent [--json]      # observed vs expected state, remediation commands,
                                 # source files, severity (blocking/degraded/advisory)
 bd doctor --deep                # full graph integrity (slow on large DBs)
 bd doctor --server              # server-mode connectivity, version, schema, pool
-bd doctor --check artifacts [--clean]     # stale JSONL/SQLite/cruft dirs
-bd doctor --check conventions             # lint + stale + orphans (advisory)
-bd doctor --check pollution [--clean]     # test issues in the database
+bd doctor --check artifacts [--clean]     # embedded-OK: stale JSONL/SQLite/cruft dirs
+bd doctor --check conventions             # embedded-OK: lint + stale + orphans (advisory)
+bd doctor --check pollution [--clean]     # embedded-OK: test issues in the database
 bd doctor --check validate [--fix]        # duplicates, orphaned deps, git conflicts
 bd doctor --migration pre|post [--json]
 bd doctor --perf                # timings + CPU profile for bug reports
 bd doctor -o diagnostics.json   # export for historical comparison
 ```
 
-`--agent` is the right mode for an AI agent: it explains rather than just
-failing, and it is ZFC-compliant — Go observes and reports, the agent decides.
+`--agent` is the right mode for an AI agent on a server-mode workspace: it
+explains rather than just failing, and it is ZFC-compliant — Go observes and
+reports, the agent decides. In embedded mode it returns
+`{"code": "embedded_unsupported", "unsupported": true, …}`.
 
 ---
 
@@ -107,12 +120,16 @@ bd is connected to a different server/database — an empty "shadow".
 
 ```bash
 grep -E "dolt_mode|dolt_server_port" .beads/metadata.json
+cat .beads/dolt-server.port; echo "$BEADS_DOLT_SERVER_PORT"
 bd doctor --server
-bd sql 'SELECT COUNT(*) FROM issues'
+bd sql 'SELECT COUNT(*) FROM issues'      # bd sql is server-mode only
 ```
 
-Fix: make sure the server runs from the correct data directory and
-`metadata.json` points at the right server/port. A stale `.beads/dolt/`
+Fix: make sure the server runs from the correct data directory and bd resolves
+the right port. The port comes from, in order: `BEADS_DOLT_SERVER_PORT`, the
+port file `.beads/dolt-server.port`, the Dolt server config's `listener.port`,
+`dolt.port` in config.yaml, then `dolt_server_port` in `metadata.json`
+(deprecated fallback). A stale `.beads/dolt/`
 alongside an external-server config can shadow the real database — confirm
 where the real data lives before removing anything.
 
@@ -141,7 +158,7 @@ bd dolt status                         # verify: same server, port 3308, ~/.bead
 
 ### Circuit breaker: "server appears down, failing fast"
 
-State lives in `/tmp/beads-circuit/beads-dolt-circuit-<host>-<port>[-<db>].json`
+Server mode. State lives in `/tmp/beads-circuit/beads-dolt-circuit-<host>-<port>[-<db>].json`
 and is shared across all `bd` processes, so every command fails until a
 successful probe resets it.
 
@@ -158,14 +175,15 @@ file can outlive a restart.
 
 ### Dolt journal corruption after an unclean shutdown
 
-`.beads/dolt-server.log` contains
+Server mode. `.beads/dolt-server.log` contains
 `possible data loss detected in journal file at offset …: corrupted journal`.
 bd will not run Dolt's data-loss repair automatically.
 
 If the remote is current:
 
 ```bash
-mv .beads/dolt .beads/dolt.corrupt.$(date +%Y%m%dT%H%M%S)
+bd dolt stop
+mv .beads/dolt ../dolt.corrupt.$(date +%Y%m%dT%H%M%S)   # OUTSIDE .beads/dolt — the server loads every subdirectory of its data dir
 bd bootstrap --dry-run
 bd bootstrap --yes
 bd stats
@@ -179,22 +197,31 @@ inspect it with `dolt fsck` before even considering
 
 ```bash
 cp -r .beads .beads.backup
-mv .beads/embeddeddolt .beads/embeddeddolt.backup   # or .beads/dolt in server mode
-bd init
+mv .beads/embeddeddolt ../embeddeddolt.backup   # server mode: bd dolt stop, then move the db out of .beads/dolt/
+bd init                 # with a git origin that has Dolt data, this re-clones from it
 bd dolt pull            # or: bd backup restore [path] --force
 ```
 
-Distinguish **logical** problems (ID collisions, wrong prefixes, orphaned deps
-— `bd doctor --fix`) from **physical** corruption (disk failure, power loss,
-two processes writing an embedded DB — restore from remote or backup).
+Run nothing else in between: any `bd` command after the move silently creates
+a fresh empty database, and `bd init` then refuses as already initialized.
 
-### `failed to import: issue already exists`
+Distinguish **logical** problems (ID collisions, wrong prefixes, orphaned deps
+— `bd doctor --fix` in server mode) from **physical** corruption (disk failure,
+power loss, two processes writing an embedded DB — restore from remote or
+backup).
+
+### Rebuilding the database from a JSONL export
 
 ```bash
-bd export -o safety.jsonl          # first
-rm -rf .beads/embeddeddolt         # or .beads/dolt
-bd init --from-jsonl
+bd export --all -o ../safety.jsonl          # first, outside .beads
+mv .beads/embeddeddolt ../embeddeddolt.old  # server mode: stop the server, move the db out of .beads/dolt/
+bd init --quiet
+bd import ../safety.jsonl                   # upserts; re-running is safe
 ```
+
+`bd init --from-jsonl` reads only the configured `import.path`
+(`.beads/issues.jsonl`) and fails if that file does not exist — it will not
+pick up an export written elsewhere.
 
 ### Imported children whose parent is gone
 
@@ -204,9 +231,11 @@ and by reviewing `bd children <parent>` before deleting.
 
 ### Old data comes back after a reset
 
-`bd admin reset --force` removes **local** data only. Issues return from
-configured remotes or from other clones that push afterwards. Reset every
-clone, or clear the remote's beads data, before re-initializing.
+`bd admin reset --force` (server mode; in embedded mode it is not supported —
+remove `.beads/` by hand, see `01-installation-and-init.md` §10) removes
+**local** data only. Issues return from configured remotes or from other
+clones that push afterwards. Reset every clone, or clear the remote's beads
+data, before re-initializing.
 
 ---
 
@@ -222,36 +251,48 @@ ancestor; the next push would fail or destroy the team's data.
 
 ```bash
 bd bootstrap      # adopt the remote's history (what you almost always want)
-bd doctor         # diagnose first, changes nothing
-bd dolt status
+bd dolt status    # diagnose first, changes nothing (server mode: also bd doctor)
 ```
 
 To genuinely overwrite the remote (coordinate with the team first):
 `bd init --reinit-local --discard-remote`, then a history-replacing push.
 
-### `init-local-exists` (exit 11)
+### `init-local-exists` (exit 11 interactively, exit 12 non-interactively)
 
-Local `.beads/` has issues a re-init would destroy.
+Local `.beads/` has issues a re-init would destroy. Exit 11 only means a
+person declined the typed confirmation at a TTY; an agent or script gets exit
+12 (`Refusing to destroy N issues in non-interactive mode.`) and needs the
+token. A plain `bd init` on an initialized workspace is neither — it is an
+ordinary exit-1 error.
 
 ```bash
 bd export > issue-export.jsonl     # not a full backup, but issue-complete
-bd init --reinit-local
+bd init --reinit-local             # interactive: confirm at the prompt
+bd init --reinit-local --prefix <prefix> --destroy-token=DESTROY-<prefix>   # non-interactive
 ```
+
+Pass `--prefix` together with the token: without it the token is rejected.
 
 Use `bd backup` instead when the database is healthy enough to produce a
 restorable backup.
 
 ### `init-token-missing` (exit 12)
 
-`--discard-remote` non-interactively without a token. Format is
+A destructive re-init without a valid token: `--discard-remote`, or
+non-interactive `--reinit-local` over existing issues. Format is
 `DESTROY-<issue-prefix>`:
 
 ```bash
-bd init --reinit-local --discard-remote --destroy-token=DESTROY-bd
+bd init --reinit-local --discard-remote --prefix bd --destroy-token=DESTROY-bd
 ```
 
 The token is deliberately **not** echoed in error messages, so automation must
 template it from project state rather than scraping the error.
+
+### `init-home-refused` (exit 15)
+
+`bd init` run directly in a home directory that is not itself a git
+repository. `cd` into the project first; `--reinit-local` does not override it.
 
 ### `pk-fork-refused`
 
@@ -276,12 +317,12 @@ bd dolt status
 
 # 2. On the canonical clone
 bd version
-bd doctor
+bd doctor                   # server mode only; skip in embedded mode
 bd dolt push --force        # make the remote authoritative
 
 # 3. On EVERY other clone
 bd export --all -o /tmp/beads-local.jsonl   # safety net for unsynced work
-rm -rf .beads/dolt                          # discard the un-mergeable history
+rm -rf .beads/embeddeddolt                  # discard the un-mergeable history (server mode: bd dolt stop, then .beads/dolt)
 bd bootstrap                                # re-clone from the remote
 bd import /tmp/beads-local.jsonl            # re-apply local-only work
 bd stats                                    # spot-check
@@ -291,9 +332,11 @@ bd stats                                    # spot-check
 older rows skipped.
 
 Prevention: sync every clone **before** upgrading (while all still run the old
-binary), designate one migrator, and have every other clone `bd bootstrap`
-rather than pull — `bd dolt pull` is refused while a clone has pending
-migrations.
+binary), designate one migrator, and have every other clone `bd dolt pull`
+with the **old** binary after the migrator pushes, then upgrade. Once a clone
+has the new binary, `bd dolt pull` is refused while migrations are pending and
+`bd bootstrap` alone prints `Nothing to do.` — move the local database aside
+first (`01-installation-and-init.md` §8).
 
 ---
 
@@ -306,10 +349,13 @@ bd dolt push
 bd dolt remote list                 # is a remote even configured?
 git ls-remote origin | grep dolt    # did refs/dolt/data ever land?
 bd hooks list
-bd doctor
+bd doctor                           # server mode only
 ```
 
 ### "cannot merge with uncommitted changes" on pull
+
+`bd dolt pull` commits pending changes itself before pulling, so this is rare;
+if it still appears:
 
 ```bash
 bd dolt commit
@@ -329,26 +375,28 @@ bd dolt push
 
 A bug in bd < 0.59.0. Upgrade.
 
-### `bd list` shows nothing after a clone
+### `bd list` fails with "no beads database found" after a clone
 
-The database was never bootstrapped: `bd bootstrap`. Manual fallback if
-bootstrap cannot cope (old bd, unusual remote): confirm
+The database was never bootstrapped: `bd bootstrap`. A warning that `.beads`
+has permissions 0775 is fixed with `chmod 700 .beads`. Manual fallback if
+bootstrap cannot cope (old bd, unusual remote; server mode): confirm
 `git ls-remote origin | grep dolt`, `bd init`, `bd dolt stop`, read
 `dolt_database` from `.beads/metadata.json`, remove the empty
 `.beads/dolt/<dbname>/`, `cd .beads/dolt && dolt clone <git-url> <dbname>`,
-then `bd dolt start`, `bd migrate --yes`, and re-register the remote.
+then `bd dolt start`, `bd migrate schema`, and re-register the remote.
 
 ### Stale locks after a crash
 
 ```bash
-bd doctor --fix --yes
+bd doctor --fix --yes      # server mode only
 ```
 
 Never remove files inside `.dolt/`.
 
 ### "fatal: Unable to read current working directory"
 
-The server's working directory vanished (common after branch switches):
+Server mode. The server's working directory vanished (common after branch
+switches):
 
 ```bash
 bd dolt stop && bd dolt start
@@ -359,17 +407,26 @@ bd dolt stop && bd dolt start
 Dolt merges cell-by-cell, so concurrent changes conflict only when they touch
 the same field of the same bead.
 
+`bd dolt pull` settles what it safely can on its own. For what it declines:
+
 ```bash
 cp -r .beads .beads.backup
-bd doctor
-bd doctor --fix
+bd conflicts list                          # which tables and issues are conflicted
+bd conflicts show [<id>]                   # base / ours / theirs, field by field
+bd conflicts resolve <id> --ours           # or --theirs; --all for everything
+bd dolt pull --strategy theirs             # or ours — embedded mode only: decide in bulk during the pull
 bd list && bd stats
 bd dolt push
 ```
 
-If a pull leaves the store wedged (or, once `bd sync` ships, it exits 2),
-inspect conflicts directly inside
-`.beads/dolt/<db>`:
+`bd sync` runs the whole cycle (pull, positive conflict check,
+recompute-blocked, push) and never auto-resolves what it cannot settle. Exit
+codes: 0 synced, 1 error, 2 merge conflict (halted, nothing pushed), 3 retries
+exhausted (transient), 4 stuck dirty working set (needs an operator).
+
+Last resort, if the `bd` commands cannot clear a wedged store, inspect
+conflicts directly with the `dolt` CLI inside `.beads/dolt/<db>` (embedded:
+`.beads/embeddeddolt/<db>`, with no `bd` process running):
 
 ```bash
 dolt sql -q 'select * from dolt_conflicts'    # positive check; do not trust exit codes alone
@@ -379,6 +436,18 @@ dolt add -A && dolt commit -m 'resolve conflict' && dolt push origin main
 ```
 
 ### Sync failure runbook
+
+Embedded mode:
+
+```bash
+cp -r .beads .beads.backup
+bd dolt remote list        # a remote is configured?
+bd dolt commit             # "Nothing to commit." is fine
+bd conflicts list
+bd sync                    # exit code says what is wrong — see above
+```
+
+Server mode:
 
 ```bash
 bd dolt stop
@@ -406,7 +475,7 @@ bd recompute-blocked          # stale is_blocked flags after a bad pull
 ```
 
 `bd recompute-blocked` is idempotent, works in embedded **and** server mode
-(unlike `bd doctor`, which is server-mode only for some checks), and repairs
+(unlike `bd doctor`, which is server-mode only), and repairs
 the denormalized flag `bd ready` trusts. Reach for it when a pull was
 interrupted or a conflict was resolved by hand.
 
@@ -474,8 +543,8 @@ bd --sandbox create "Fix bug" -p 1
 
 Sandbox mode disables Dolt auto-push so bd works without server control or
 network access; sync manually once outside (`bd dolt push`). If staleness
-errors persist, `bd doctor --fix` forces a metadata refresh (low risk — it
-updates tracking metadata, not issues).
+errors persist in server mode, `bd doctor --fix` forces a metadata refresh
+(low risk — it updates tracking metadata, not issues).
 
 ### MCP server not working
 
@@ -490,16 +559,20 @@ Then restart the client and check its MCP panel.
 
 ### Hooks not running
 
+bd installs its hooks in `.beads/hooks/` and points `core.hooksPath` there;
+`.git/hooks/` is not consulted.
+
 ```bash
-ls -la .git/hooks/
-bd hooks install
+git config core.hooksPath      # should be <repo>/.beads/hooks
+ls -la .beads/hooks/
 bd hooks list
-chmod +x .git/hooks/pre-commit
+bd hooks install
+bd doctor --check-health       # silent when hooks are healthy (works in embedded mode)
 ```
 
 ### Chained pre-commit hooks stopped running
 
-`beads: hook 'pre-commit' timed out after 300s -- continuing without beads`.
+`beads: hook 'pre-commit' timed out after 300s — continuing without beads`.
 The beads shim wraps `bd hooks run`, which chains to *your* hooks, so the
 deadline covers the whole pipeline.
 
@@ -541,10 +614,11 @@ git worktree prune
 ```bash
 bd status
 du -sh .beads/embeddeddolt         # or .beads/dolt
-bd admin compact --dry-run --all
+bd admin compact --stats
+bd admin compact --auto --dry-run --all   # a mode (--analyze, --apply or --auto) is required
 bd admin compact --analyze
 bd admin compact --dolt            # Dolt GC to reclaim disk
-bd doctor --perf                   # timings + profile
+bd doctor --perf                   # timings + profile (server mode only)
 bd list --skip-labels              # skip label hydration when you don't need it
 bd list -n 20                      # cap results
 bd count --by-status               # counts without materializing rows
@@ -560,15 +634,12 @@ component (`bd init --prefix fe` / `--prefix be`) or run `bd gc` regularly.
 | Variable | Subsystem | Output |
 |---|---|---|
 | `BD_DEBUG` | General | stderr |
-| `BD_DEBUG_RPC` | CLI ↔ Dolt server RPC | stderr |
-| `BD_DEBUG_SYNC` | Sync and import timestamp protection | stderr |
 | `BD_DEBUG_ROUTING` | Issue routing / multi-repo resolution | stderr |
-| `BD_DEBUG_FRESHNESS` | Database file replacement detection | server log |
 
 ```bash
 BD_DEBUG=1 bd ready
 BD_DEBUG=1 bd dolt push 2> debug.log
-BD_DEBUG_SYNC=1 bd dolt push        # "Protected bd-123: local=… >= incoming=…"
+BD_DEBUG_ROUTING=1 bd show <id>
 bd --verbose list
 ```
 
@@ -579,7 +650,8 @@ bd --verbose list
 ```bash
 bd version
 bd info --json
-bd doctor --agent --json
+bd context --json
+bd doctor --agent --json     # full diagnostics in server mode only
 uname -a
 ```
 
@@ -597,6 +669,7 @@ GitHub Discussions. Include reproduction steps.
 | Fresh clone has no data | `bd bootstrap` |
 | Hooks stale after upgrade | `bd hooks install` |
 | Config vs reality drift | `bd config drift`, `bd config apply` |
+| Merge conflicts | `bd conflicts list`, `bd conflicts resolve`, `bd sync` |
 | Cycles | `bd dep cycles`, `bd dep remove` |
 | Duplicates | `bd duplicates --auto-merge` |
 | Completed epics still open | `bd epic close-eligible` |

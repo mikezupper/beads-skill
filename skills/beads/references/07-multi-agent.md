@@ -13,14 +13,21 @@ There is no agent registry. Assignees are plain strings.
 bd assign bd-42 agent-1          # a coordinator hands work out
 bd update bd-42 --claim          # an agent takes work for itself (ATOMIC)
 bd ready --claim --json          # take the first ready bead matching filters
-bd assign bd-42 ""               # unassign
-bd update bd-42 --status open    # make it claimable again
+bd assign bd-42 ""               # unassign (unclaimed bead, or your own)
+bd unclaim bd-42                 # release your claim: clears assignee, status → open
 ```
 
 **Prefer `--claim` whenever agents self-select.** It sets assignee and
 `in_progress` in one atomic operation: the first claim wins, and re-claiming
 something you already hold is idempotent. `bd assign` followed by
 `bd update --status` is two operations and races.
+
+A claim is the assignee, not the status. `bd update <id> --status open` leaves
+the assignee in place, and a bead assigned to someone else cannot be claimed
+even when open — release with `bd unclaim`. `bd assign` refuses to overwrite or
+clear another actor's live `in_progress` claim without `--force`; for a guarded
+transfer use `bd update <id> --if-assignee <holder> -a <new>` (a mismatch
+writes nothing and exits 13).
 
 Seeing who is doing what:
 
@@ -35,16 +42,26 @@ bd ready --unassigned
 
 ## 2. Claim leases
 
-> **Not in the 1.2.2 binary.** `bd heartbeat`, `bd reclaim`, and `bd unclaim`
-> are registered on upstream `main` but 1.2.2 rejects them with
-> `Error: unknown command`. This section documents the design as upstream
-> describes it, for when it ships. On 1.2.2, claims are plain
-> `assignee` + `in_progress` state with no TTL: detect abandoned work with
-> `bd list --status in_progress` plus `bd stale`, and release it manually with
-> `bd update <id> --status open` and `bd assign <id> ""`.
+`--claim` (on `bd update` and `bd ready`) takes a lease with a 5-minute TTL —
+fixed in 1.4.0, no flag or config key — visible as `lease_expires_at` /
+`heartbeat_at` in `--json`. It is kept alive by heartbeats and reaped when a
+worker dies:
 
-A claim can carry a lease with a TTL, kept alive by heartbeats and reaped when
-a worker dies. Two rules matter, and they matter *most* in federated setups:
+```bash
+bd heartbeat bd-42                 # owner only; alias: bd hb. Beat well inside 5m
+bd reclaim                         # reaper: expired leases → open, assignee cleared
+bd reclaim --older-than 15m        # grace past expiry (default 10m = 2× TTL)
+bd reclaim --assignee agent-1 --label lane-a   # scope; also --id, --label-any, --exclude-label
+bd unclaim bd-42 [--reason "..."]  # holder releases its own claim
+bd unclaim bd-42 --if-assignee agent-1   # supervisor: only if still held by agent-1
+```
+
+Heartbeat refreshes write no Dolt commit. An expired lease does not free the
+bead by itself — something must run `bd reclaim` (a supervisor on a timer). A
+bead handed over with `bd assign` or `-a` carries no lease until the new
+holder's first `bd heartbeat`, so `bd reclaim` never reaps it before then.
+
+Two rules matter, and they matter *most* in federated setups:
 
 - **A lease is only meaningful on the replica that granted it.** The `leases`
   table is clone-local and never replicates. What crosses a federation bridge
@@ -106,7 +123,8 @@ bd assign bd-42 agent-b
 # Agent B
 bd list --assignee agent-b
 bd comments bd-42            # read the handoff before starting
-bd update bd-42 --claim
+bd update bd-42 --claim      # idempotent: already assigned to agent-b
+bd heartbeat bd-42           # arms the lease (a handed-over bead has none)
 ```
 
 Use `bd comment` for messages between agents and `bd note` for the bead's own
@@ -171,8 +189,10 @@ bd merge-slot release [--holder me]
 
 Mechanics: the slot is a bead where `status=open` means available,
 `status=in_progress` means held, `metadata.holder` is the current holder, and
-`metadata.waiters` is a priority-ordered queue. `--wait` enqueues instead of
-failing. Always release in a `trap`/`finally` — a leaked slot stalls everyone.
+`metadata.waiters` is a priority-ordered queue. `--wait` adds you to the queue
+but does not block: `acquire` on a held slot exits 1 either way, and `release`
+hands the slot to no one — poll `acquire` until it succeeds. Always release in
+a `trap`/`finally` — a leaked slot stalls everyone.
 
 ---
 
@@ -270,8 +290,10 @@ bd list --json | jq '.[] | select(.source_repo == "~/.beads-planning")'
 bd dep add impl-42 plan-10 --type blocks     # cross-repo edge
 ```
 
-`bd doctor` warns when a routing target is missing from `repos.additional`
-(the classic "my beads vanished" cause).
+A routing target missing from `repos.additional` is the classic "my beads
+vanished" cause. `bd doctor` warns about it in server mode only (in embedded
+mode `bd doctor` prints a notice and exits 0); in embedded mode compare
+`bd config get routing.contributor` with `bd repo list`.
 
 Moving beads between repos:
 
@@ -294,7 +316,7 @@ walking up from the current directory, like git.
 - Run **one** MCP server instance, not one per project — it resolves the
   workspace from each request's working directory. One instance per project
   invites operations landing in the wrong database.
-- On a machine with many projects in server mode, use
+- On a machine with many projects in server mode (not the embedded default), use
   `bd init --shared-server` (or `BEADS_DOLT_SHARED_SERVER=1`) so all projects
   share one server at `~/.beads/shared-server/`. Every project must have a
   unique prefix — the prefix is the database name.
@@ -309,12 +331,14 @@ other over Dolt remotes. No central server; each town stays autonomous.
 
 ```bash
 bd federation add-peer <name> <endpoint>
+bd federation remove-peer <name>
 bd federation list-peers
 bd federation sync [--peer <name>] [--strategy ours|theirs]
 bd federation status [--peer <name>]
 ```
 
-Peer names: start with a letter, alphanumeric plus `-`/`_`, ≤64 chars.
+Peer names: start with a letter, alphanumeric plus `-`/`_`, ≤64 chars
+(enforced only when credentials are stored with `--user`).
 
 Endpoints: `dolthub://org/repo`, `gs://bucket/path`, `s3://bucket/path`,
 `az://…`, `file:///path`, `https://host/path`, `ssh://host/path`,
@@ -334,9 +358,10 @@ not at `add-peer`, so you can configure ahead of infrastructure.
 Without `--strategy`, a sync that hits merge conflicts **pauses** and reports
 the conflicting tables rather than auto-resolving.
 
-Sovereignty tiers (`federation.sovereignty`): `T1` full sovereignty (data never
-leaves controlled infrastructure), `T2` regional, `T3` trusted provider, `T4`
-unrestricted. Topologies: hub-spoke, mesh, hierarchical.
+Sovereignty tiers (`federation.sovereignty`, `add-peer --sovereignty`): `T1`–
+`T4` or empty. In 1.4.0 the value is validated and stored as a label only —
+nothing enforces it, and `add-peer` records it only together with `--user`.
+Topologies: hub-spoke, mesh, hierarchical.
 
 Wisps are excluded from federation push by default
 (`federation.exclude_types: [wisp]`), so execution traces never enter shared
@@ -354,11 +379,6 @@ remotesapi peer push/pull.
 
 The BYO-cloud path: point both machines at one GCS/S3 path and you have a
 federation with no server and no hosted account.
-
-> The setup below works on 1.2.2. The **`bd sync` convenience loop** it
-> references does not — substitute
-> `bd dolt pull && bd recompute-blocked && bd dolt push` until it ships. See
-> the callout under "The sync loop" below.
 
 ```bash
 # Machine one (holds the database you want to share)
@@ -382,19 +402,15 @@ persists `sync.remote` so `bd sync` needs no flags.
 
 ### The sync loop and its exit codes
 
-> **Not in the 1.2.2 binary.** `bd sync` is registered on upstream `main` but
-> 1.2.2 rejects it with `Error: unknown command`. Until it ships, drive the
-> loop yourself: `bd dolt pull && bd recompute-blocked && bd dolt push`, and
-> treat a non-zero exit from either Dolt step as "stop and look". The exit-code
-> contract below applies to `bd sync` once available.
-
 `bd sync` is pull → positive conflict check → repair `is_blocked` → push with
 bounded retry.
 
 ```bash
 bd sync
 bd sync --remote mini
-bd sync --json
+bd sync --attempts 5      # pull/push retry budget (default 3)
+bd sync --yes             # consent to adopting git origin when no remote exists
+bd sync --json            # {"status","attempts","pulled","pushed","rows_corrected"}
 # cron, every minute:
 * * * * * cd /path/to/workspace && /usr/local/bin/bd sync --json >> /tmp/bd-sync.log 2>&1
 ```
@@ -412,9 +428,11 @@ Choosing an interval:
 - **Staleness *is* the interval** — every replica's view of the others is up to
   one full interval old, by construction.
 - Lease TTL and reclaim grace must both exceed it (see §2).
-- A longer interval means **more conflicts**, not just staler data:
-  `updated_at` is touched by every mutation, so two replicas editing the same
-  bead between syncs conflict even when the fields differ. Disjoint edits to
+- A longer interval means **more silently superseded edits**, not just staler
+  data. Two replicas editing the same bead between syncs auto-merge: different
+  fields both survive; the same field settles last-write-wins with a
+  `Notice: auto-merged issue …` line, and the older edit is gone. Only
+  conflicts outside those classes halt with exit 2. Disjoint edits to
   *different* beads merge cleanly at any cadence.
 
 Measured on a real two-machine deployment (~1.3k issues, ~115k chunks, GCS):
@@ -429,7 +447,7 @@ cadence is comfortable and mostly no-ops.
 | Pull fails on a fresh machine, no conflicts | No Dolt commit identity: `dolt config --global --add user.name/user.email` |
 | Auth works in the shell but sync fails in server mode | `CALL DOLT_PUSH/PULL` runs inside the server process with its startup environment. bd routes cloud-credentialed remotes through a `dolt` CLI subprocess; if it still fails, restart the server with credentials in its environment |
 | Remote not named `origin` on one machine | Pass `--remote` per machine, or rename so both match |
-| `bd sync` exits 2 | Inspect `dolt_conflicts` in `.beads/dolt/<db>`, resolve with `dolt conflicts resolve --ours/--theirs`, commit, push, then let the timer resume |
+| `bd sync` exits 2 | `bd conflicts list` / `bd conflicts show [id]`, then `bd conflicts resolve <id> --ours\|--theirs` (or `--all`), then `bd sync` and let the timer resume. No raw `dolt` CLI needed |
 
 ### `bd sync` vs `bd federation sync`
 
@@ -438,6 +456,35 @@ cadence is comfortable and mostly no-ops.
 | Target | the workspace's configured remote | named peer towns |
 | Conflicts | halts (exit 2), no override switch | `--strategy ours\|theirs` available |
 | Use for | replicas of *one* database across machines | sharing across independent teams/orgs |
+
+### HTTP API and events journal
+
+**Server mode only:** `bd serve` exposes the bd work surface over HTTP for
+automation clients. An embedded workspace refuses it (`bd serve requires a Dolt
+SQL server`); embedded agents just run the CLI.
+
+```bash
+bd serve --addr 127.0.0.1:8080                       # default 127.0.0.1:0 = ephemeral port
+bd serve --addr 127.0.0.1:8080 --auth-token-file /path/to/tokens   # Bearer auth, one token per line
+bd connect http://127.0.0.1:8080                     # attach a workspace to that server
+bd connect --clear                                   # back to the previous backend
+```
+
+No auth on loopback by default and never TLS; a non-loopback bind needs
+`--allow-non-loopback` plus a token file. Hooks do not fire for HTTP writes.
+`bd connect` writes the untracked `.beads/http_target.json` and sets the
+backend to `http`; the client token comes from
+`BEADS_HTTP_TOKEN=host[:port]=<token>`, never a flag.
+
+`bd events` reads a durable journal of committed mutations (any storage mode).
+Off by default; per replica — changes arriving by pull are not journaled.
+
+```bash
+bd config set events-journal true
+bd events tail --since 0 --limit 50     # JSON lines after a seq; --follow to stream
+bd events export                        # whole journal
+bd events prune --before <seq>          # retention is automatic: 7 days / 100k rows
+```
 
 ---
 
@@ -450,4 +497,5 @@ cadence is comfortable and mostly no-ops.
 - Serialize conflict-prone work with a merge slot.
 - Sync at session end so other agents see your state (`bd dolt push`).
 - Name replicas with `node_id` before relying on automated reclaim.
-- Watch for stale claims: `bd list --status in_progress` plus `bd stale`.
+- Reap dead workers with `bd reclaim` on a timer; `bd list --status in_progress`
+  shows who holds what (`bd stale` only looks back 30 days by default).

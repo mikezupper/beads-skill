@@ -41,6 +41,7 @@ bd dolt pull          # fetch and merge
 bd dolt push --force  # overwrite remote history — ask a human first
 bd dolt push --remote <name>
 bd dolt commit -m "checkpoint"     # commit the working set explicitly
+bd sync               # pull → conflict check → repair is_blocked → push (see 07 §9)
 ```
 
 Typical two-machine rhythm:
@@ -61,9 +62,12 @@ Rules that are not optional:
 
 - **Always use `bd dolt …`**, never the raw `dolt` CLI while the server is
   running — it causes journal corruption.
-- **Commit before pulling.** Uncommitted working-set changes make
-  `bd dolt pull` fail with "cannot merge with uncommitted changes"; run
-  `bd dolt commit` first.
+- **Pull auto-commits first.** `bd dolt pull` commits pending working-set
+  changes before merging, so `bd dolt commit` is only needed in `batch`/`off`
+  auto-commit mode before a push. Concurrent edits to one bead auto-merge
+  (same field: last-write-wins, with a `Notice:` line); anything the pull
+  cannot settle is handled with `bd conflicts list|show|resolve`, or in
+  embedded mode `bd dolt pull --strategy ours|theirs`.
 - **Push before switching machines.** Unpushed work exists only locally.
 - **Never use JSONL as sync.** `bd import` is upsert-only; it cannot infer that
   records absent from an export were deleted or pruned.
@@ -73,13 +77,15 @@ Rules that are not optional:
 ## 3. Remotes
 
 `bd init` auto-detects `git remote get-url origin` and configures a Dolt remote
-named `origin`, persisted as `sync.remote` in `.beads/config.yaml`. Commit that
-config so fresh clones can bootstrap.
+named `origin`, persisted as `sync.remote` in `.beads/config.yaml`. bd commits
+that config to git itself, so fresh clones can bootstrap.
 
 ```bash
 bd dolt remote list
-bd dolt remote add origin git+ssh://git@github.com/org/repo.git
-bd dolt remote add origin git+https://github.com/org/repo.git
+bd dolt push --yes      # no Dolt remote yet: adopt git origin as `origin`, then push
+bd dolt remote add origin git+ssh://git@github.com/org/beads-data.git   # a repo other than git origin
+bd dolt remote add origin git+https://github.com/org/beads-data.git
+bd dolt remote add --allow-git-origin origin git+ssh://git@github.com/org/repo.git
 bd dolt remote add origin https://doltremoteapi.dolthub.com/org/beads
 bd dolt remote add origin gs://bucket/path
 bd dolt remote add origin aws://bucket/path      # or s3://
@@ -87,11 +93,17 @@ bd dolt remote add origin file:///path/to/remote
 bd dolt remote remove origin
 ```
 
+`bd dolt remote add` refuses a URL that matches the code repo's git origin (in
+any spelling) unless `--allow-git-origin` is passed; `bd dolt push` with no
+Dolt remote adopts git origin only with consent (`--yes`, or an interactive
+prompt) and otherwise exits 1.
+
 Always use `bd dolt remote add`, not raw `dolt remote add`: bd registers the
 remote through the store API so a running SQL server sees it immediately.
 Remotes added with the `dolt` CLI land in filesystem config only, and push/pull
-then fail with *remote not found* until the server restarts. `bd doctor`
-reports legacy CLI-only or mismatched remotes under "Dolt Remote Migration".
+then fail with *remote not found* until the server restarts. In server mode,
+`bd doctor` reports legacy CLI-only or mismatched remotes under "Dolt Remote
+Migration" (`bd doctor` does not run in embedded mode).
 
 Verify the remote actually received data:
 
@@ -116,7 +128,7 @@ Hosted Dolt auth: `DOLT_REMOTE_USER`, `DOLT_REMOTE_PASSWORD`.
 ```bash
 git clone git@github.com:org/repo.git && cd repo
 bd bootstrap            # auto-detects, clones the DB, wires the remote
-bd list && bd history   # verify
+bd list && bd vc status # verify
 ```
 
 `bd bootstrap` never deletes issues. Its decision order: clone from
@@ -130,13 +142,15 @@ database is authoritative):
 ```bash
 bd dolt remote list                                   # empty?
 bd export -o .beads/issues.pre-remote.jsonl           # optional audit export
-bd dolt remote add origin git+ssh://git@github.com/org/repo.git
-bd dolt push
-# commit the resulting .beads/config.yaml change
+bd dolt push --yes        # adopts git origin as the Dolt remote and pushes
+# or, for a remote that is not the code repo's git origin:
+#   bd dolt remote add origin <url> && bd dolt push
+# bd commits the resulting .beads/config.yaml change (sync.remote) itself
 ```
 
 Then other machines run `bd dolt pull`, or `bd bootstrap` if their database is
-missing or stale.
+missing. `bd bootstrap` is a no-op when a database already exists — it never
+replaces one.
 
 ---
 
@@ -150,11 +164,10 @@ Two different "commits" exist: a **SQL transaction commit** (durable in the
 Dolt *working set*) and a **Dolt version-control commit** (recorded in
 *history*, visible to `bd history` and to push/pull/merge).
 
-`dolt.auto-commit` controls the second. Embedded mode defaults to on — every
-write command creates a history commit, which is why history grows and why
-`bd compact` exists. Server mode defaults to off, because firing `DOLT_COMMIT`
-after every write under concurrent load produces "database is read only"
-errors; there, commit explicitly.
+`dolt.auto-commit` controls the second. It defaults to `on` in both embedded
+and server mode — every write command creates a history commit, which is why
+history grows and why `bd compact` exists. `batch` and `off` leave writes in
+the working set until `bd dolt commit`.
 
 ```bash
 bd --dolt-auto-commit off create "No history commit for this one"
@@ -162,7 +175,12 @@ bd --dolt-auto-commit batch create "..."     # accumulate, then:
 bd dolt commit -m "Batch: created issues"
 ```
 
-### Auto-backup (opt-in)
+### Auto-backup
+
+With `backup.enabled` unset, auto-backup is **on in embedded mode when the repo
+has a git remote** and off otherwise (no git remote; server, shared-server, and
+proxied-server mode). `bd backup status` shows the effective value. Set it
+explicitly to override:
 
 ```yaml
 backup:
@@ -287,20 +305,26 @@ Dolt keeps its own history, separate from git.
 
 ```bash
 bd history <id> [--limit n]        # an issue's version history
-bd diff <from-ref> <to-ref>        # e.g. bd diff HEAD~5 HEAD
+bd diff <from-ref> <to-ref>        # branch names or full commit hashes, e.g. bd diff feature-x main
 bd branch                          # list Dolt branches
 bd branch feature-x                # create one
-bd vc status                       # current branch, hash, uncommitted changes
+bd vc status                       # current branch and commit hash
 bd vc commit -m "checkpoint"
 bd vc merge feature-x [--strategy ours|theirs]
 bd show <id> --as-of <commit-or-branch>
 ```
 
-Power-user access to the underlying store (embedded: `.beads/embeddeddolt/`,
-server: `.beads/dolt/`) — only with every writer stopped:
+Refs accept letters, digits, and `_ . / -` only: `HEAD~N` is rejected
+(`invalid ref format`) by both `bd diff` and `--as-of`. Take commit hashes from
+`bd history <id>`.
+
+Power-user access to the underlying store (embedded:
+`.beads/embeddeddolt/<database>/`, server: `.beads/dolt/`; `<database>` is
+`dolt_database` in `.beads/metadata.json`) — needs the separate `dolt` CLI,
+and only with every writer stopped:
 
 ```bash
-cd .beads/embeddeddolt
+cd .beads/embeddeddolt/<database>
 dolt log
 dolt diff main feature-x
 dolt blame issues
@@ -320,43 +344,51 @@ bd dolt set database|host|port|user|data-dir <value> [--update-config]
 
 The server auto-starts transparently when needed; explicit control is for
 diagnostics. Runtime files live in `.beads/`: `dolt-server.pid`,
-`dolt-server.log`, `dolt-server.port`.
+`dolt-server.log`, `dolt-server.port`. Server mode requires Dolt 2.6.0+.
 
-Embedded mode has no server, no ports, and no log file — `bd dolt status`
-reports the in-process engine and the on-disk data directory instead.
+Embedded mode (the default) has no server, no ports, and no log file. There
+only `bd dolt status` and `bd dolt show` work — they report the in-process
+engine and the on-disk data directory; `start`, `stop`, `test`, `killall`, and
+`clean-databases` fail with "not supported in embedded mode (no Dolt server)".
+`bd dolt commit|push|pull|remote` work in every mode.
+
+A third, experimental mode — `bd init --proxied-server`, a per-workspace proxy
+in front of a dolt sql-server — also exists.
 
 ---
 
 ## 10. Git integration
 
 `bd init` installs thin shim hooks that call `bd hooks run <name>`, so
-upgrading `bd` updates hook behaviour automatically.
+upgrading `bd` updates hook behaviour automatically. It puts them in
+`.beads/hooks/` and points git's `core.hooksPath` there.
 
 | Hook | What it does |
 |---|---|
 | `pre-commit` | Runs chained hooks; exports `.beads/issues.jsonl` when `export.auto` is on, so it lands in the same commit |
 | `post-merge` | Runs chained hooks; imports JSONL **only** as a legacy fallback when no Dolt remote is configured |
 | `pre-push` | Runs chained hooks |
-| `post-checkout` | Runs chained hooks |
+| `post-checkout` | Runs chained hooks; on a branch checkout, the same legacy JSONL import as `post-merge` |
 | `prepare-commit-msg` | Adds an `Executed-By:` agent identity trailer |
 
 ```bash
 bd hooks install            # .git/hooks/
 bd hooks install --beads    # .beads/hooks/  (recommended for the Dolt backend)
 bd hooks install --shared   # .beads-hooks/  (versioned, shareable)
-bd hooks install --chain    # run pre-existing hooks first
 bd hooks list               # installed | outdated | missing
 bd hooks uninstall
 ```
 
 Shims use section markers, so content outside the markers survives installs and
-upgrades. Installation is worktree-aware. **Re-run `bd hooks install` after
-every `bd` upgrade.**
+upgrades, and pre-existing hook content always runs alongside the bd section
+(`--chain` is a no-op kept for compatibility). Installation is worktree-aware.
+**Re-run `bd hooks install` after every `bd` upgrade.**
 
 External hook managers are detected (lefthook, husky, pre-commit, prek, hk,
-overcommit, yorkie, simple-git-hooks); `bd doctor` reports whether they call
-`bd hooks run`, and `bd doctor --fix` reinstalls with `--chain`. For
-config-driven managers, add a `bd hooks run <hook>` step directly.
+overcommit, yorkie, simple-git-hooks); in server mode `bd doctor` reports
+whether they call `bd hooks run` and `bd doctor --fix` reinstalls (`bd doctor`
+does not run in embedded mode — use `bd hooks list`). For config-driven
+managers, add a `bd hooks run <hook>` step directly.
 
 Hook timeout: 300s default, override with `BEADS_HOOK_TIMEOUT` (positive whole
 seconds). The deadline covers your *entire* chained pipeline, so slow
@@ -390,8 +422,12 @@ bd where                     # authoritative: which workspace is active
 bd worktree create feature-auth [--branch fix-1]
 bd worktree list
 bd worktree info [--json]
-bd worktree remove feature-auth [--force]
+bd worktree remove feature-auth [--merged-into main | --force]
 ```
+
+`bd worktree remove` fails closed: the worktree must be clean and its HEAD
+contained in the branch's upstream or in `--merged-into <ref>`. With neither an
+upstream nor `--merged-into` it refuses; `--force` skips both checks.
 
 A local `./.beads` may legitimately be absent in a worktree — that is not a
 bug. Embedded mode serves one writer at a time; for concurrent writers across
@@ -434,16 +470,16 @@ their own databases instead. Worktrees do not need redirects.
 
 ## 12. Reclaiming space
 
-Four tools with different blast radii:
+Six tools with different blast radii:
 
 | Command | Removes | Reversible |
 |---|---|---|
 | `bd admin compact` | Text of old closed beads, replaced by a summary | `bd restore <id> --apply` |
 | `bd prune --older-than 30d --force` | Closed **non-ephemeral** beads | no |
 | `bd purge --force` | Closed **ephemeral** beads (wisps) | no |
-| `bd compact` | Squashes Dolt commits older than N days | no |
-| `bd flatten --force` | **All** Dolt history → one commit | no |
-| `bd gc` | Decay + compact + Dolt GC in one pass | no |
+| `bd compact` | Squashes Dolt commits older than N days (default 30), then full Dolt GC | no |
+| `bd flatten --force` | **All** Dolt history → one commit, then full Dolt GC | no |
+| `bd gc` | Decay (**deletes** closed beads older than 90 days by default) + compact + Dolt GC | no |
 
 ```bash
 bd status                              # counts first
@@ -457,6 +493,7 @@ bd compact --dry-run && bd compact --days 30 --force
 bd gc --dry-run
 bd gc --older-than 30
 bd gc --skip-decay --skip-dolt
+bd gc --full                           # collect all storage generations (slower)
 bd flatten --dry-run                   # last resort; irreversible
 ```
 
@@ -464,14 +501,19 @@ bd flatten --dry-run                   # last resort; irreversible
 everything closed) and skips pinned, open, in-progress, and ephemeral beads. It
 is reference-aware: closed beads whose ID appears in an open bead's
 description, notes, or comments are protected, so ADRs and decision records
-that live work still cites are not deleted.
+that live work still cites are not deleted. `--retain-ids` (also on `bd purge`)
+leaves a permanent tombstone so a deleted ID can never be created again.
 
-Deleting rows frees rows, not disk — pair pruning with `bd flatten` or
-`bd admin compact --dolt` (Dolt GC) to actually reclaim space.
+Deleting rows frees rows, not disk — pair pruning with `bd compact`,
+`bd flatten`, or `bd gc --full` to actually reclaim space. Plain `bd gc` runs
+Dolt's generational GC, which never revisits data an earlier GC already moved
+to the old generation; `--full` does.
 
-`bd admin cleanup --force` deletes closed issues outright (`--older-than n`,
-`--ephemeral`, `--cascade`) and is blunter than `bd prune`. `bd admin reset
---force` removes the entire local workspace.
+**Server mode only:** `bd admin cleanup --force` deletes closed issues outright
+(`--older-than n`, `--ephemeral`, `--cascade`) and is blunter than `bd prune`;
+`bd admin reset --force` removes the entire local workspace. Embedded mode
+refuses both, and `bd admin compact --dolt` cannot GC an embedded store — use
+`bd prune` / `bd purge` and `bd gc --full` there.
 
 ---
 
@@ -481,10 +523,11 @@ Deleting rows frees rows, not disk — pair pruning with `bd flatten` or
   share a data directory.
 - Prefer embedded mode for automated workflows; prefer server mode for
   genuinely concurrent writers.
-- `bd admin reset --force` only clears **local** data — old issues return from
-  the remote or from other clones that push later.
+- `bd admin reset --force` (server mode only) only clears **local** data — old
+  issues return from the remote or from other clones that push later.
 - Never migrate two clones of one remote independently across a schema
   migration: exactly one designated migrator, everyone else `bd bootstrap`.
   See `11-troubleshooting.md` for the `pk-fork-refused` recovery.
-- `sync.require_confirmation_on_mass_delete` prompts before pushing a merge
-  that deletes most of your issues — worth enabling on shared databases.
+- `sync.require_confirmation_on_mass_delete` is an accepted, validated config
+  key, but nothing in 1.4.0 reads it — it does not prompt or block a push. Do
+  not rely on it; check `bd status` counts after a pull instead.
