@@ -18,8 +18,8 @@ into a project. A project only ever contains a `.beads/` directory.
 | `beads-mcp` | Python MCP server that shells out to `bd` | Only where there is no shell (Claude Desktop, Amp) |
 
 No runtime dependencies: no PostgreSQL, Redis, Docker, or node_modules. The
-standalone `dolt` CLI is needed **only** for server mode or for direct database
-surgery.
+standalone `dolt` CLI is needed **only** for server mode (Dolt 2.6.0 or newer)
+or for direct database surgery.
 
 ---
 
@@ -74,7 +74,7 @@ prints an explanatory error instead of federating.
 ### Verify
 
 ```bash
-bd version          # e.g. "bd version 1.2.2 (6c124203e: HEAD@6c124203e771)"
+bd version          # e.g. "bd version 1.4.0 (98652e20e: HEAD@98652e20e06d)"
 bd help
 which -a bd         # MUST show exactly one path
 ```
@@ -95,24 +95,35 @@ the SHA-256 before adding an exclusion.
 ```bash
 cd your-project
 bd init            # interactive: prompts for contributor/maintainer role
-bd init --quiet    # AGENTS: non-interactive, installs hooks, no prompts
+bd init --quiet    # AGENTS: quiet output, installs hooks
 ```
+
+`--quiet` only silences output. Prompts are skipped by `--non-interactive`,
+`BD_NON_INTERACTIVE=1`, `CI=true`, or a non-TTY stdin — which is what an agent
+shell normally is, so `bd init --quiet` does not prompt there.
 
 `bd init` does all of this:
 
 1. Creates `.beads/` and an embedded Dolt database at `.beads/embeddeddolt/`.
 2. Writes `.beads/.gitignore` so the database and runtime files never enter git.
 3. Writes `.beads/metadata.json` (backend identity — **tracked in git**).
-4. Installs git hooks (skip with `--skip-hooks`).
-5. Creates or updates `AGENTS.md` and runs the project Codex/Claude setup
-   (skip with `--skip-agents`, or go fully invisible with `--stealth`).
+4. Installs git hooks into `.beads/hooks/` and points `core.hooksPath` there
+   (skip with `--skip-hooks`).
+5. Creates or updates `AGENTS.md` and runs the project Claude/Codex/Cursor
+   setup (skip with `--skip-agents`, or go fully invisible with `--stealth`).
 6. If the repo has a git `origin`, configures a Dolt remote named `origin`
    pointing at the same URL, persisted as `sync.remote` in `.beads/config.yaml`.
 7. Prompts for your role, which sets `git config beads.role`.
+8. Commits everything it generated (`bd init: initialize beads issue
+   tracking`) — `.beads/` files, agent files, and the generated skill.
+   `--stealth` makes no commit.
 
 The issue prefix defaults to the current directory name; override with
-`--prefix`. Prefixes are lowercase letters/digits/hyphens, must start with a
-letter, max 8 characters. The prefix **cannot** be changed with
+`--prefix`. Keep it short and lowercase by convention — `bd init` does not
+enforce that: it accepts long and mixed-case prefixes, turns dots into
+underscores, and prepends `bd_` when the prefix does not start with a letter or
+underscore. `bd rename-prefix` is stricter (lowercase letters/digits/hyphens,
+letter first, trailing hyphen). The prefix **cannot** be changed with
 `bd config set` — only `bd init --prefix`, `bd bootstrap`, or
 `bd rename-prefix`.
 
@@ -124,8 +135,8 @@ letter, max 8 characters. The prefix **cannot** be changed with
 | `-q, --quiet` | Suppress output |
 | `--non-interactive` | Skip every prompt; role defaults to maintainer. Auto-detected when stdin is not a TTY or `CI=true` |
 | `--skip-hooks` | Do not install git hooks |
-| `--skip-agents` | Do not touch `AGENTS.md` or install Claude/Codex integration |
-| `--stealth` | Invisible mode: `.git/info/exclude` entries, no hooks, no agent files |
+| `--skip-agents` | Do not touch `AGENTS.md` or install Claude/Codex/Cursor integration |
+| `--stealth` | Invisible mode: `.git/info/exclude` entries, sets `no-git-ops: true`, no hooks, no agent files, no commit |
 | `--role maintainer\|contributor` | Set the role without prompting |
 | `--contributor` | Run the OSS-contributor wizard (separate planning repo) |
 | `--team` | Run the team wizard |
@@ -141,6 +152,7 @@ letter, max 8 characters. The prefix **cannot** be changed with
 | `--agents-file/--agents-profile/--agents-template` | Control the generated agent instructions |
 | `--reinit-local` | Re-init over existing local data (destructive; see below) |
 | `--discard-remote` + `--destroy-token` | Also discard the remote's history (very destructive) |
+| `--recreate-missing` | Authorize a fresh empty database when the configured server-mode database is missing (never implied by other flags) |
 
 ### Non-interactive init for agents
 
@@ -160,16 +172,20 @@ d=$(mktemp -d); ( cd "$d" && bd init --quiet --prefix test --skip-hooks --skip-a
 
 ### `bd init` refusals are a safety feature
 
-`bd init` and `bd dolt` refuse operations that could destroy history, printing
-a pattern code. Do not brute-force past them; see `11-troubleshooting.md`.
+`bd init` and `bd dolt` refuse operations that could destroy history. Do not
+brute-force past them; see `11-troubleshooting.md`. The codes below are the
+names upstream's recovery playbooks use — branch on the exit status, not on
+the name.
 
 | Code | Exit | Meaning |
 |---|---|---|
 | `init-force-refused` | 10 | Remote already has Dolt history; you asked for local history to win. Use `bd bootstrap` to adopt the remote instead. |
-| `init-local-exists` | 11 | Local `.beads/` has issues that a re-init would destroy. Export first. |
-| `init-token-missing` | 12 | `--discard-remote` non-interactively without `--destroy-token=DESTROY-<prefix>`. |
+| `init-local-exists` | 11 | Interactive only: you declined the typed confirmation for a re-init over existing issues. |
+| `init-token-missing` | 12 | Destructive re-init without a valid `--destroy-token=DESTROY-<prefix>`: `--discard-remote`, or — non-interactively — `--reinit-local` over existing issues. **This is the one agents hit.** |
+| `init-home-refused` | 15 | Run directly in a home directory that is not itself a git repository. |
 
-`bd help init-safety` prints the full contract.
+A plain `bd init` in an already-initialized workspace is an ordinary error
+(exit 1), not one of these. `bd help init-safety` prints the full contract.
 
 ---
 
@@ -182,10 +198,12 @@ absent. Do not run `bd init`:
 git clone git@github.com:org/repo.git && cd repo
 bd bootstrap          # auto-detects and clones the Dolt DB, wires the remote
 bd list               # should show issues
-bd doctor
+bd ping
 ```
 
-`bd bootstrap` is non-destructive and never deletes issues. It picks its action
+`bd bootstrap` is non-destructive and never deletes issues — which also means
+it never replaces a database that already exists (it prints `Nothing to do.`).
+It picks its action
 automatically: clone from `sync.remote`; else clone from git origin's
 `refs/dolt/data`; else restore from `.beads/backup/*.jsonl`; else import
 `.beads/issues.jsonl`; else create a fresh database; else validate the existing
@@ -201,7 +219,7 @@ one. Flags: `--dry-run`, `--json`, `-y/--yes`, `--non-interactive`.
 | Data | `.beads/embeddeddolt/` | `.beads/dolt/` |
 | Writers | one at a time (file lock) | many concurrent |
 | Process | in-process, no ports, no PID | external `dolt sql-server` |
-| Needs `dolt` installed | no | yes |
+| Needs `dolt` installed | no | yes (2.6.0 or newer) |
 | Good for | solo work, CI, containers, single agent | several agents on one machine, orchestrators, federation |
 
 The choice is persisted in `.beads/metadata.json`. Migrate between modes with
@@ -241,12 +259,13 @@ is not supported in socket mode.
 ├── config.yaml       # project config          — TRACKED in git
 ├── config.local.yaml # machine-local overrides — do not commit
 ├── formulas/         # workflow templates (see 05-workflows.md)
-└── hooks/            # optional script hooks / bd-managed git hooks
+└── hooks/            # bd-managed git hooks (core.hooksPath points here)
 ```
 
 Never track a database directory in git or Git LFS. If one was committed:
-`bd doctor --fix` (updates the gitignore), `git rm --cached -r .beads/embeddeddolt/`,
-commit, and use BFG or `git filter-repo` to purge history if needed.
+`git rm --cached -r .beads/embeddeddolt/`, check that `.beads/.gitignore` lists
+it (server mode: `bd doctor --fix` regenerates the gitignore), commit, and use
+BFG or `git filter-repo` to purge history if needed.
 
 ---
 
@@ -254,7 +273,7 @@ commit, and use BFG or `git filter-repo` to purge history if needed.
 
 ```bash
 bd init --quiet --prefix <prefix>
-bd doctor                     # health: hooks, schema, gitignore, migrations
+bd ping                       # database opens (bd doctor is server-mode only — see 11 §1)
 bd hooks list                 # installed / outdated / missing
 bd setup claude --check       # or codex/cursor/... — see 10-harness-integration.md
 bd prime                      # confirm the workflow contract renders
@@ -262,10 +281,12 @@ bd create "Verify beads works" -p 3 -t chore -d "Smoke test." && bd ready
 bd dolt remote list           # empty is fine locally; needed for team sync
 ```
 
-Commit `.beads/metadata.json`, `.beads/config.yaml`, and whatever agent
-instruction files you want shared (`AGENTS.md`, `CLAUDE.md`).
+`bd init` has already committed `.beads/metadata.json`, `.beads/config.yaml`,
+and the agent files it generated; commit later changes to them, and `git rm`
+any generated agent file you do not want shared.
 
-**If upstream's Claude Code plugin is installed** (`/plugin install beads`), it
+**If upstream's Claude Code plugin is installed** (`/plugin marketplace add
+gastownhall/beads`, then `/plugin install beads`), it
 registers its own SessionStart and PreCompact hooks running `bd prime`, and
 `bd setup claude` will deliberately skip writing hooks so `bd prime` does not
 fire twice. This skill assumes the plugin is *not* installed. If you want both,
@@ -277,58 +298,83 @@ pick one hook owner: either uninstall the plugin, or skip `bd setup claude`.
 
 Replacing the binary is not the whole story. Order matters, because once the
 new binary is installed a database with pending migrations is gated on **every**
-open — including `bd dolt push` and `bd dolt pull`.
+open — reads, `bd export`, `bd dolt push` and `bd dolt pull` included.
 
 ```bash
-# 1. With the CURRENT binary: publish and sync everything.
-bd dolt push
+# 1. With the CURRENT binary: sync and publish everything.
 bd dolt pull
+bd dolt commit
+bd dolt push
 
-# 2. Back up. Cheap, issue-complete, importable by any version.
+# 2. Back up, still with the CURRENT binary. Cheap, issue-complete,
+#    importable by any version.
+mkdir -p .beads/backup
 bd export --all -o .beads/backup/pre-migrate-$(date +%Y%m%d).jsonl
 
 # 3. Install the new binary (same method you used originally).
 
-# 4. Post-upgrade housekeeping.
+# 4. Consent to the schema migration (see below), then housekeeping.
+bd migrate schema
 bd info --whats-new
 bd hooks install
 bd version
 ```
+
+bd does not apply pending schema migrations to an existing database on its
+own: every command is refused until the operator consents with
+`bd migrate schema` (`BD_ALLOW_MIGRATE=1` is the scripted form). Bare
+`bd migrate` only reconciles version metadata and is not consent. Migrating is
+one-way — older binaries refuse the migrated database — so an agent should not
+run the consent command a refusal prints without the user's go-ahead.
 
 ### Crossing a schema migration on a remote-backed database
 
 Exactly one clone migrates. The others adopt.
 
 ```bash
-# Designated migrator only:
-bd migrate
+# Designated migrator only (new binary):
+bd migrate schema
 bd dolt push
 
-# Every other clone (after installing the new binary):
-bd bootstrap        # re-clones the migrated DB; bd dolt pull is refused here
+# Every other clone, still on the OLD binary, after the migrator has pushed:
+bd dolt pull        # brings the migrated schema down with the data
+# ...then install the new binary.
 ```
 
-`bd bootstrap` replaces the local database, which is why step 1 published
-everything first. Migrating two clones independently forks the schema and
-produces `pk-fork-refused` — unrecoverable by merge; see `11-troubleshooting.md`.
+A clone that already runs the new binary cannot pull (the gate refuses it), and
+`bd bootstrap` alone prints `Nothing to do.` because the database exists. Move
+the local database aside first, then re-clone and re-apply the step 2 backup:
 
-The gate is state-aware: it auto-migrates when the remote is at the same schema
-version (safe first-mover), stops and points at `bd bootstrap` when the remote
-is already migrated, and stops for a human on a genuine fork.
-`BD_SMART_GATE=0` makes it block unconditionally;
-`BD_ALLOW_REMOTE_MIGRATE=1 bd migrate` declares this clone the designated
-migrator for scripted upgrades — wire it into exactly one clone's job, never all.
+```bash
+mv .beads/embeddeddolt ../embeddeddolt.pre-adopt   # server mode: bd dolt stop, then move the db out of .beads/dolt/
+bd bootstrap                                       # clones the migrated database from the remote
+bd import .beads/backup/pre-migrate-<date>.jsonl   # re-applies local-only work
+```
 
-`bd doctor` includes a migration-content-skew check that flags a forked schema.
+Migrating two clones independently forks the schema and produces
+`pk-fork-refused` — unrecoverable by merge; see `11-troubleshooting.md`.
+
+On a remote-backed database a second gate applies on top of the consent above:
+it refuses to migrate in place unless this clone is the single designated
+migrator, pointing at adoption when the remote is already migrated and
+stopping for a human on a genuine fork. `--force` on `bd migrate` /
+`bd migrate schema` (or `BD_ALLOW_REMOTE_MIGRATE=1` for scripted upgrades)
+declares this clone the migrator — wire it into exactly one clone's job, never
+all. `BD_SMART_GATE=0` makes the gate block unconditionally. A shared server is
+never migrated without that explicit consent, since it changes the schema for
+every connected client.
+
+In server mode, `bd doctor` includes a migration-content-skew check that flags
+a forked schema.
 
 ### Migration commands
 
 ```bash
 bd migrate --inspect --json   # plan + database state, for agent analysis
 bd migrate --dry-run          # preview
-bd migrate                    # apply
-bd migrate --yes              # apply and clean up old files
-bd migrate schema [--json]    # explicit, idempotent schema migration
+bd migrate schema [--json]    # apply pending schema migrations (idempotent; this is the consent)
+bd migrate                    # check/update database version metadata only
+bd migrate --yes              # same, auto-confirming prompts
 bd upgrade status|review|ack  # what changed since the version you last ran
 ```
 
@@ -337,17 +383,20 @@ bd upgrade status|review|ack  # what changed since the version you last ran
 ## 9. Coexisting with the files `bd init` generates
 
 `bd init` does not only create `.beads/` — by default it also installs agent
-instructions, and one of those is **a skill named `beads`**. Verified on 1.2.2,
-a default `bd init --quiet` in a git repo writes:
+instructions, and one of those is **a skill named `beads`**. Verified on 1.4.0,
+a default `bd init --quiet` in a git repo writes (and commits):
 
 ```
-.beads/…                          the database and hooks
+.beads/…                          the database, hooks, README.md
+.beads.gate.lock                  runtime lock (gitignored)
 .gitignore
 AGENTS.md                         managed beads section
 CLAUDE.md                         managed beads section
 .claude/settings.json             SessionStart hook → bd prime
 .codex/config.toml                [features] hooks = true
 .codex/hooks.json                 SessionStart/PreCompact/PostCompact/UserPromptSubmit
+.cursor/hooks.json                sessionStart/preCompact/postToolUse
+.cursor/rules/beads.mdc           always-apply rules file
 .agents/skills/beads/SKILL.md     ← upstream's own ~2 KB beads skill
 .agents/skills/beads/agents/openai.yaml
 ```
@@ -358,6 +407,7 @@ CLAUDE.md                         managed beads section
 |---|---|---|
 | **Claude Code** | `.claude/skills/` or `~/.claude/skills/` | **No.** `bd init` writes a *hook* to `.claude/settings.json`, never a skill. |
 | **Codex** | `.agents/skills/` | **Yes.** `bd init` writes `.agents/skills/beads/SKILL.md` — the same name. |
+| **Cursor** | `.agents/skills/` | **Yes.** The Cursor integration installs and shares the same skill file. |
 
 ### Install order does not protect you
 
@@ -377,7 +427,7 @@ teammate's `bd init` can reach it.
 **Codex — skip the generated agent files, then restore the hooks.**
 
 ```bash
-bd init --quiet --prefix <prefix> --skip-agents      # .beads/ + .gitignore ONLY
+bd init --quiet --prefix <prefix> --skip-agents      # .beads/ + .gitignore ONLY (still committed)
 mkdir -p .agents/skills
 cp -r /path/to/beads-skill/skills/beads .agents/skills/
 ```
@@ -392,18 +442,25 @@ injection. Add it back by hand — the exact file is in
 hooks = true
 ```
 
-Note that a later `bd setup codex` (or a plain `bd init` re-run) will clobber
-the skill again. Keep your copy in version control and re-copy after any beads
-setup command.
+Note that a later `bd setup codex` or `bd setup cursor` (or a plain `bd init`
+re-run) will clobber the skill again. Keep your copy in version control and
+re-copy after any beads setup command.
 
-**Already initialized?** Remove upstream's generated skill first — verified to
-remove `.agents/` cleanly and its managed `AGENTS.md` section, leaving `bd`
-fully functional:
+**Already initialized?** Remove upstream's generated skill first. Codex and
+Cursor share it, so `bd setup codex --remove` alone keeps the skill while the
+Cursor integration is installed — remove both (verified to remove `.agents/`
+cleanly, leaving `bd` fully functional):
 
 ```bash
+bd setup cursor --remove
 bd setup codex --remove
+mkdir -p .agents/skills
 cp -r /path/to/beads-skill/skills/beads .agents/skills/
 ```
+
+The removals delete the Codex/Cursor hook files and the Codex section of
+`AGENTS.md`; the general `<!-- BEGIN BEADS INTEGRATION -->` block in
+`AGENTS.md` and `.codex/config.toml` stay.
 
 ### Verifying you have the right skill
 
@@ -424,11 +481,17 @@ identically with none of them present.
 ## 10. Uninstalling / removing beads
 
 ```bash
+# Server mode:
 bd admin reset            # dry-run: shows what would be removed
 bd admin reset --force    # removes .beads/, bd git hooks, sync worktrees
+
+# Embedded mode (bd admin reset is not supported there):
+bd hooks uninstall        # removes bd's hooks and the core.hooksPath setting
+bd setup claude --remove  # repeat for each installed recipe (codex, cursor, ...)
+rm -rf .beads
 ```
 
-`bd admin reset` removes **local** data only. Issues can come back from a
+Either way this removes **local** data only. Issues can come back from a
 configured Dolt remote or from other clones that push afterwards. For a true
 clean slate, reset every clone (or clear the remote's beads data) first. If an
 old version left hidden sync worktrees:

@@ -37,14 +37,14 @@ bd setup --add myeditor .myeditor/rules.md   # save a custom recipe
 
 | Recipe | Files written |
 |---|---|
-| `claude` | `.claude/settings.json` (or `~/.claude/settings.json` with `--global`) + a managed `CLAUDE.md` section |
+| `claude` | `.claude/settings.json` + a managed `CLAUDE.md` section (with `--global`: `~/.claude/settings.json` + `~/.claude/CLAUDE.md`) |
 | `codex` | `.agents/skills/beads/` + a managed `AGENTS.md` section + `.codex/config.toml` + `.codex/hooks.json` |
-| `cursor` | `.cursor/rules/beads.mdc` (+ `.cursor/hooks.json`) |
+| `cursor` | `.cursor/rules/beads.mdc` + `.cursor/hooks.json` + `.agents/skills/beads/` (with `--global`: `~/.cursor/hooks.json` + `~/.agents/skills/beads/`, no rules file) |
 | `gemini` | `~/.gemini/settings.json` (or `.gemini/settings.json` with `--project`) + a `GEMINI.md` section |
 | `copilot` | `.copilot-plugin/plugin.json` + `.github/copilot-instructions.md` |
-| `factory` / `mux` / `opencode` | Managed `AGENTS.md` section (mux also `.mux/` layers) |
+| `factory` / `mux` / `opencode` | Managed `AGENTS.md` section (mux also writes hook scripts `.mux/init`, `.mux/tool_post`, `.mux/tool_env`; `.mux/AGENTS.md` with `--project`, `~/.mux/AGENTS.md` with `--global`) |
 | `aider` | `.aider.conf.yml` + `.aider/BEADS.md` + `.aider/README.md` |
-| `junie` | `.junie/guidelines.md` + `.junie/mcp/mcp.json` |
+| `junie` | `.junie/guidelines.md` + `.junie/mcp/mcp.json` (see §6) |
 | `windsurf` / `cody` / `kilocode` / `kiro` | A single rules file under the tool's directory |
 
 Recipe types: `file` (write one file), `hooks` (patch JSON settings),
@@ -64,13 +64,16 @@ type = "file"
 `factory`, `mux`, and `opencode` append a section to `AGENTS.md` wrapped in
 `BEGIN/END BEADS INTEGRATION` HTML comments. The begin marker carries version,
 profile, and hash metadata — e.g.
-`<!-- BEGIN BEADS INTEGRATION v:1 profile:full hash:19cc25d9 -->` — so
+`<!-- BEGIN BEADS INTEGRATION v:1 profile:full hash:9c890b20 -->` — so
 `--check` can report `missing`, `stale`, or `current`. Re-running setup updates
 in place; `--remove` deletes only the managed section.
 
 `bd setup codex` uses its own marker pair (`BEGIN/END BEADS CODEX SETUP`), so
 running it alongside `factory`/`mux` leaves two managed sections side by side,
 each with independent `--check` and `--remove`.
+
+The mux `tool_post` hook runs `bd dolt push` after every file edit, and `init`
+runs `bd prime --stealth` when the workspace starts.
 
 One `AGENTS.md` serves Factory Droid, Mux, OpenCode, Cursor, Zed, Jules, and
 other AGENTS.md-aware tools — a good starting point for mixed-tool teams.
@@ -80,12 +83,13 @@ other AGENTS.md-aware tools — a good starting point for mixed-tool teams.
 | Profile | Used by | Content |
 |---|---|---|
 | `full` | Factory, Mux, OpenCode | Complete command reference, types, priorities, workflow |
-| `minimal` | Claude Code, Copilot CLI, Gemini CLI | A pointer to `bd prime` plus a quick reference (~60% smaller) |
+| `minimal` | Claude Code, Gemini CLI, `bd init`'s `AGENTS.md` | A pointer to `bd prime` plus a quick reference (~40% smaller) |
 
 Hook-enabled agents get `minimal` because `bd prime` injects full context at
 session start; AGENTS-first agents get `full` because the file *is* the
 integration surface. If a file already carries a `full` section and a `minimal`
-tool installs to the same path, `full` is preserved.
+tool installs to the same path, `full` is preserved. Copilot CLI's
+`.github/copilot-instructions.md` is a static file with no managed markers.
 
 Codex is skill-based instead: `.agents/skills/beads/SKILL.md` plus managed
 `AGENTS.md` guidance telling Codex when to use it.
@@ -99,7 +103,7 @@ every teammate and tool gets the same rules.
 
 ```bash
 bd setup claude              # project: .claude/settings.json + CLAUDE.md section
-bd setup claude --global     # ~/.claude/settings.json
+bd setup claude --global     # ~/.claude/settings.json + ~/.claude/CLAUDE.md
 bd setup claude --check
 bd setup claude --remove
 bd setup claude --stealth    # bd prime --stealth --hook-json: flush only, no git ops
@@ -108,7 +112,12 @@ bd setup claude --stealth    # bd prime --stealth --hook-json: flush only, no gi
 This installs a **SessionStart hook** running `bd prime --hook-json`.
 SessionStart fires on start, resume, clear, **and after context compaction**,
 so no separate `PreCompact` hook is needed. `--hook-json` wraps the markdown in
-the JSON envelope Claude Code expects.
+the JSON envelope Claude Code expects. `bd init` already runs this project
+install (§4), so on a freshly initialised repo `--check` is usually enough.
+
+`--stealth` on a project that already has the normal hook **adds a second
+SessionStart entry** instead of replacing it — run `bd setup claude --remove`
+first.
 
 Manual equivalent:
 
@@ -182,7 +191,8 @@ table points at.
 ```bash
 bd setup codex
 bd setup codex --check
-bd setup codex --global      # writes under $CODEX_HOME, else ~/.codex
+bd setup codex --global      # $CODEX_HOME (else ~/.codex) + ~/.agents/skills/beads/
+bd setup codex --remove
 ```
 
 Project setup writes:
@@ -192,7 +202,17 @@ Project setup writes:
 - `.codex/config.toml` — `[features] hooks = true`
 - `.codex/hooks.json` — the hook configuration
 
-`bd init` runs this automatically unless `--skip-agents` or `--stealth`.
+`--global` writes `AGENTS.md`, `config.toml`, and `hooks.json` under
+`$CODEX_HOME`, but the skill always goes to `~/.agents/skills/beads/`.
+
+`--remove` deletes the hooks and the `BEGIN/END BEADS CODEX SETUP` section. It
+keeps `.agents/skills/beads/` while the Cursor integration is installed (also
+run `bd setup cursor --remove`), and leaves `.codex/config.toml` and any
+`BEADS INTEGRATION` block in `AGENTS.md` alone.
+
+`bd init` runs this automatically — along with the Claude Code and Cursor
+setups and a `minimal` `AGENTS.md` section — and commits the generated files to
+git, unless `--skip-agents` or `--stealth`.
 
 Codex 0.129.0+ supports `/hooks`, compact lifecycle hooks, and hook-provided
 developer context. The lifecycle beads uses:
@@ -294,8 +314,10 @@ VS Code 1.96+.
   invocations and routes each call to the correct `.beads` workspace based on
   the working directory. It never caches or stores issue data.
 - Run **one** instance across all projects, not one per project.
-- `bd prime` auto-detects MCP and switches to a ~50-token reminder instead of
-  the full command reference. Force either mode with `--mcp` / `--full`.
+- `bd prime` auto-detects MCP and switches to a short reminder (~300 tokens)
+  instead of the full command reference. Detection is narrow: an `mcpServers`
+  key containing "beads" in `~/.claude/settings.json`. Force either mode with
+  `--mcp` / `--full`.
 - Claude Code prompts before each MCP tool call unless you opt out:
   `{"enabledMcpjsonServers": ["beads"]}` (auto-approve beads) or
   `{"enableAllProjectMcpServers": true}`. There is no per-tool granularity —
@@ -308,14 +330,14 @@ VS Code 1.96+.
 
 | Tool | Setup | Notes |
 |---|---|---|
-| **Cursor** | `bd setup cursor` | `.cursor/rules/beads.mdc`, re-included every turn |
+| **Cursor** | `bd setup cursor [--global]` | `.cursor/rules/beads.mdc`, re-included every turn; `sessionStart` / `preCompact` / `postToolUse` hooks run `bd cursor-hook`; shares `.agents/skills/beads/` with Codex |
 | **Windsurf** | `bd setup windsurf` | `.windsurf/rules/beads.md` |
 | **Gemini CLI** | `bd setup gemini [--project]` | SessionStart hook with `--hook-json` (Gemini requires JSON stdout) + `GEMINI.md` section |
 | **Copilot CLI** | `bd setup copilot` | `.copilot-plugin/plugin.json` registers `bd prime` hooks; project-scoped only |
 | **Copilot in VS Code** | MCP | `.vscode/mcp.json` |
 | **Aider** | `bd setup aider` | Human-in-the-loop: the AI *suggests* `bd` commands, you run them with `/run` |
-| **Factory Droid / Mux / OpenCode** | `bd setup factory\|mux\|opencode` | Managed `AGENTS.md` section, `full` profile |
-| **Junie** | `bd setup junie` | `.junie/guidelines.md` + MCP config |
+| **Factory Droid / Mux / OpenCode** | `bd setup factory\|mux\|opencode` | Managed `AGENTS.md` section, `full` profile; Mux also gets `.mux/` hook scripts |
+| **Junie** | `bd setup junie` | `.junie/guidelines.md` + MCP config. The generated `mcp.json` runs `bd mcp`, which does not exist — change it to `"command": "beads-mcp"` with no args |
 | **Cody / Kilo Code / Kiro** | `bd setup cody\|kilocode\|kiro` | Single rules file |
 
 In worktree, shared, or `BEADS_DIR` setups, confirm the resolved workspace with
@@ -330,6 +352,8 @@ tool after setup if it is already running.
 bd prime                  # full CLI context (~1–2k tokens)
 bd prime --hook-json      # wrapped for SessionStart hooks
 bd prime --memories-only  # just the memories, for compact hooks
+bd prime --no-memories    # omit the memories section
+bd prime --max-memories N --max-memory-chars N   # cap injected memories
 bd prime --stealth        # no git operations in the close protocol
 bd prime --full           # force full output even under MCP
 bd prime --mcp            # force minimal MCP-mode output
@@ -339,15 +363,25 @@ bd prime --export         # dump the default content for customization
 What it prints: a truncation warning, your persistent memories, the session
 close protocol, core rules, the essential command set, quality/lifecycle
 commands, and common workflows — adapted to the detected environment (git
-remote present or not, git authority, MCP or CLI).
+remote present or not, git authority, MCP or CLI). Outside a workspace it
+prints nothing and exits 0 (an empty envelope under `--hook-json`).
 
-Two customization hooks:
+Customization hooks:
 
-- `.beads/PRIME.md` in the local clone or resolved workspace **replaces** the
-  output entirely. Start from `bd prime --export`.
+- `.beads/PRIME.md` in the local clone or resolved workspace — else a global
+  `PRIME.md` in bd's user config dir (`~/.config/beads/` on Linux) —
+  **replaces** the workflow text. Memories are still appended (suppress with
+  `--no-memories`); `--memories-only` ignores it. Start from
+  `bd prime --export`.
 - `bd config set no-git-ops true` removes git commands from the close protocol
   when you want to control commits manually.
-- `prime.max-memories` / `prime.max-memory-chars` bound the memory section.
+- `prime.max-memories` / `prime.max-memory-chars` bound the memory section
+  (the flags above win).
+- `bd config set agent.profile conservative|minimal|team-maintainer` (or
+  `BD_AGENT_PROFILE`) sets the git/commit authority wording; default
+  `conservative`.
+- `prime.disabled` / `BD_PRIME_DISABLED=true` makes `bd prime` print nothing,
+  for sessions whose host briefs the agent itself.
 
 If your host stores hook output in a file and shows only a preview, read the
 full file — that is what the leading truncation warning is for.
@@ -371,14 +405,16 @@ instruction file lean and always current. For tools that cannot run hooks, use
 
 ```bash
 bd version
-bd doctor                  # includes integration status
-bd hooks list
+bd doctor                  # integration status — server mode only
+bd hooks list              # git hooks (in .beads/hooks/ via core.hooksPath), not harness hooks
 bd setup claude --check    # or codex / cursor / gemini / ...
 bd prime                   # must succeed standalone
 bd where                   # correct workspace?
 ```
 
 - *Hooks not firing?* Restart the tool, re-run `--check`, read `bd doctor`.
+  In the default embedded mode `bd doctor` does not run (only
+  `--check=artifacts|conventions|pollution`), so `--check` is the test there.
 - *Context missing?* Make sure `bd prime` works standalone; if it fails, fix
   the underlying beads problem first.
 - *`bd prime` running twice?* Both the plugin and `bd setup claude` installed

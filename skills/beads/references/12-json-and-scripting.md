@@ -6,7 +6,8 @@ How to drive beads programmatically without parsing human output.
 
 ## 1. The JSON contract
 
-`--json` is the stable contract. `--format` is for human-readable variants.
+`--json` is the stable contract. `--format` is for other renderings (on
+`bd list` it exports the dependency graph: `digraph`, `dot`, or a Go template).
 
 ### Current (legacy) shapes
 
@@ -34,8 +35,10 @@ How to drive beads programmatically without parsing human output.
 ```
 
 **Errors** emit `{"schema_version":1,"error":"…","code":"…","hint":"…"}` —
-most on stderr, some command-result paths on stdout. `code` and `hint` are
-optional. JSON-mode errors exit 1.
+most on stderr, some command-result paths (e.g. `bd show` not-found) on
+stdout. `code` and `hint` are optional; multi-ID `update`/`close` failures add
+`failed: [{"id","error"}]`. JSON-mode errors exit 1. A few argument errors
+(`bd create --json` with no title) are still plain `Error: …` text.
 
 ### The envelope (opt-in now, default in v2.0)
 
@@ -56,7 +59,8 @@ also carries `pagination`:
 ```
 
 `total` is omitted when unknown; the whole key is absent when nothing was
-truncated. In legacy mode you get a stderr text hint instead.
+truncated. The stderr text hint ("Showing 2 of 31 ready issues…") prints in
+both modes; in legacy mode it is the only signal.
 
 Consumer migration:
 
@@ -74,7 +78,7 @@ stderr is a TTY and at most once per invocation, so scripts never see it.
    but still try to parse — additive changes do not bump it.
 2. Parse list commands as arrays.
 3. **Ignore unknown fields.** New fields appear without a version bump.
-4. Use `--json`, never `--format json`.
+4. Use `--json`; `--format json` is at best a synonym for it.
 
 `schema_version` increments only when fields are added/renamed/removed,
 structure changes, or types change.
@@ -86,18 +90,22 @@ structure changes, or types change.
 **`bd list --json`** — required per item: `id`, `title`, `status`, `priority`,
 `issue_type`, `created_at`. Optional: `description`, `owner`, `updated_at`,
 `closed_at`, `labels[]`, `dependencies[]`, `dependency_count`,
-`dependent_count`, `comment_count`, `parent`.
+`dependent_count`, `comment_count`, `parent`. `dependencies[]` here (and in
+`bd export`) are **edge records**: `issue_id`, `depends_on_id`, `type`,
+`created_at`, `created_by`, `metadata`.
 
 **`bd ready --json`** — same schema, filtered to unblocked beads.
 
 **`bd blocked --json`** — standard fields plus `blocked_by_count` and
-`blocked_by[]`.
+`blocked_by[]` (an array of ID strings).
 
 **`bd show --json`** — an array, one element per requested ID, no
 `schema_version` (pinned by a contract test). Adds `description`,
 `acceptance_criteria`, `revision` (guarded-write concurrency token, always
-present, legacy rows carry `0`), `dependencies[]`, and `comments[]` **only**
-with `--include-comments`. Without it you get `comment_count`, plus
+present, a decimal **string** — legacy rows carry `"0"`), `dependencies[]`, and
+`comments[]` **only** with `--include-comments`. `dependencies[]` here are
+embedded **issue objects** carrying `dependency_type` — not the edge records
+`bd list` emits, so a jq filter written for one silently misses on the other. Without it you get `comment_count`, plus
 `comments_omitted: true` when a nonzero count was left out.
 
 **`bd import --json`** — `source`, `created`, `updated`, `unchanged`,
@@ -157,7 +165,7 @@ transaction: any error rolls back the whole batch.
 
 ```
 close <id> [reason...]
-update <id> <key>=<value> [<key>=<value> ...]      # status, priority, title, assignee
+update <id> <key>=<value> [<key>=<value> ...]      # status, priority, title, assignee, force
 create <type> <priority> <title...>
 dep add <from-id> <to-id> [type]
 dep remove <from-id> <to-id>
@@ -168,8 +176,15 @@ dep remove <from-id> <to-id>
 printf 'close bd-1 done\nupdate bd-2 status=in_progress\n' | bd batch
 bd batch -f operations.txt -m "Sprint cleanup"
 bd batch --dry-run -f operations.txt
-bd list --status stale -q | awk '{print "close",$1," stale"}' | bd batch
+bd stale --json | jq -r '.[] | "close \(.id) stale"' | bd batch
 ```
+
+(The `bd list --status stale -q | awk …` example in `bd batch --help` does not
+work: `stale` is not a status and `-q` prints the status icon first.)
+
+`update … status=closed` applies the `bd close` guard (open children or a live
+blocker) and one refusal rolls back the whole batch; add `force=true` to
+override. `close <id>` in a batch does not apply that guard.
 
 Tokens are whitespace-separated; double-quoted strings may contain spaces
 (`\"` and `\\` escape). This is a deliberately narrow subset — `show`, `list`,
@@ -198,7 +213,7 @@ single `bd dolt commit`.
 ### Markdown import format
 
 ```markdown
-# Fix Authentication Bug
+## Fix Authentication Bug
 
 ### Type
 bug
@@ -217,6 +232,9 @@ Users can't log in after the recent deployment.
 bd create -f issue.md
 ```
 
+One bead per `##` heading; the `###` fields attach to it. A file with only a
+`#` title is rejected ("expected ## Issue Title format").
+
 ---
 
 ## 5. `bd query` — the query language
@@ -228,7 +246,7 @@ bd query "type=bug AND label=urgent"
 bd query "assignee=none AND type=task"
 bd query "NOT status=closed"
 bd query "created>30d AND status!=closed"
-bd query "id=bd-*"
+bd query 'id="bd-*"'                       # wildcards need the inner quotes
 bd query "status=open" --parse-only        # show the AST
 ```
 
@@ -236,7 +254,10 @@ Operators `= != > >= < <=`; boolean `AND OR NOT` (case-insensitive) with
 parentheses. Fields: `status`, `priority`, `type`, `assignee`, `owner`,
 `label`, `title`, `description`, `notes`, `created`, `updated`, `started`,
 `closed`, `id`, `spec`, `pinned`, `ephemeral`, `template`, `parent`,
-`mol_type`. `none` means empty. Dates: `7d`, `24h`, `2w`, `2026-01-15`,
+`mol_type`, plus `metadata.<key>=<value>` and `has_metadata_key=<key>`. `none`
+means empty. `owner` only parses inside an `OR` expression (alone it fails with
+"requires predicate mode"), and `status=` rejects custom statuses — use
+`bd list --status` for those. Dates: `30min`, `7d`, `24h`, `2w`, `6m`, `1y`, `2026-01-15`,
 `2026-01-15T10:00:00Z`, `tomorrow`, `"next monday"`, `"in 3 days"`.
 
 Flags: `-a/--all` (include closed), `-n/--limit` (default 50, 0 = unlimited),
@@ -278,18 +299,12 @@ Three different things are called "events". Pick deliberately.
 | **Audit history** | The per-bead trail behind `bd history <id> --events` | A person asks who changed what, when |
 | **Events journal** | One workspace-wide, sequence-ordered stream of committed mutations, replayable from a checkpoint | A machine keeps its own copy of the graph in step |
 
-Stored event kinds include `issue.created`, `issue.updated`, `issue.closed`,
-`dependency.added`, `sync.completed`.
+Audit event types (`bd history <id> --events --json`, field `event_type`)
+include `created`, `updated`, `claimed`, `status_changed`, `commented`,
+`closed`, `reopened`, `dependency_added`, `dependency_removed`, `label_added`,
+`label_removed`.
 
 ### The events journal
-
-> **Not in the 1.2.2 binary.** `bd events` (and the `bd serve` HTTP surface
-> below) are registered on upstream `main` but 1.2.2 rejects them with
-> `Error: unknown command`, and the `events-journal*` config keys go with them.
-> Everything below documents the design as upstream describes it, for when it
-> ships. On 1.2.2, the available substitutes are `bd history <id>` for
-> per-bead audit trails and polling `bd export` / `bd list --json` for an
-> external mirror.
 
 Off by default, local to one clone, bounded once on.
 
@@ -322,13 +337,14 @@ bd events prune --before 4000
 JSON Lines, one record per line, in sequence order:
 
 ```json
-{"seq":1,"ts":"2026-01-02T03:04:05Z","op":"create","issue_id":"bd-100","issue":{…}}
-{"seq":11,"ts":"2026-01-02T03:04:05Z","op":"delete","issue_id":"bd-100","issue":null}
+{"seq":1,"ts":"2026-01-02T03:04:05Z","op":"create","issue_id":"bd-100","actor":"alice","issue":{…}}
+{"seq":11,"ts":"2026-01-02T03:04:05Z","op":"delete","issue_id":"bd-100","actor":"alice","issue":null}
 ```
 
 Record contract: `seq` (assigned inside the mutation's transaction; gapless,
 strictly increasing, never reused — a rolled-back write burns no number), `ts`,
-`op`, `issue_id`, `issue` (full post-mutation state, `null` on delete), plus
+`op`, `issue_id`, `actor` (omitted on derived records such as an `is_blocked`
+flip), `issue` (full post-mutation state, `null` on delete), plus
 `dep` on `dep_add`/`dep_remove` and `comment` on `comment`.
 
 Public operation vocabulary: `create`, `update` (any field/label/metadata/claim
@@ -338,9 +354,9 @@ journaled with `comment.source` ∈ {`structured`, `audit`}; a public projection
 should **skip** comment records rather than fault on them. An ID rename has no
 op of its own — it replays as remove-edges, delete, create, re-add.
 
-`issue` is the row plus labels plus `is_blocked` (so a dependency change
-replays without recomputing the graph); it never inlines dependencies or
-comments.
+`issue` is the row plus labels plus `is_blocked` (present only when true, so
+a dependency change replays without recomputing the graph); it never inlines
+dependencies or comments.
 
 Dependency records are asymmetric: a `dep_add` is recorded for **every**
 accepted add including an idempotent metadata-refreshing re-add (treat it as an
@@ -372,7 +388,9 @@ with `--limit (response.since - your since)`, then take the gap.
 
 ### Over HTTP
 
-A consumer already talking to `bd serve` reads the same journal:
+A consumer already talking to `bd serve` reads the same journal. `bd serve`
+is **server mode only** (the embedded backend refuses it) and binds an
+ephemeral port unless `--addr 127.0.0.1:8080` names one:
 
 ```bash
 curl 'http://127.0.0.1:8080/v0/beads/events?since=4211&limit=500'
@@ -440,9 +458,12 @@ it** — a workspace only ever written remotely needs its own schedule.
 
 Separate from the journal: an append-only JSONL file at
 `.beads/interactions.jsonl`, intended to be versioned in git, for answering
-"why did the agent do that?" and for building SFT/RL datasets.
+"why did the agent do that?" and for building SFT/RL datasets. **Disabled by
+default** — `bd audit record` fails until it is enabled; `bd history <id>
+--events` needs no sidecar.
 
 ```bash
+bd config set audit.enabled true          # or BD_AUDIT_ENABLED=1 per process
 bd audit record --kind llm_call --model <m> --prompt "..." --response "..." --issue-id bd-42
 bd audit record --kind tool_call --tool-name bash --exit-code 0 --issue-id bd-42
 bd audit record --stdin < entry.json
@@ -471,17 +492,18 @@ meant for another tool. `OTEL_SDK_DISABLED=true` forces it off.
 `OTEL_SERVICE_NAME` (default `bd`) and `OTEL_RESOURCE_ATTRIBUTES` shape the
 resource. Log export is not implemented yet.
 
-Metrics: `bd_storage_operations_total`, `bd_storage_operation_duration_ms`,
-`bd_storage_errors_total` (attribute `db.operation`); `bd_db_retry_count_total`,
-`bd_db_lock_wait_ms`; `bd_issue_count` (gauge by `status`);
-`bd_ai_input_tokens_total`, `bd_ai_output_tokens_total`,
-`bd_ai_request_duration_ms`.
+Metric instruments (OTel names; a Prometheus-style backend rewrites dots to
+underscores and may append unit/`_total` suffixes): `bd.storage.operations`,
+`bd.storage.operation.duration`, `bd.storage.errors` (attribute
+`db.operation`); `bd.db.retry_count`, `bd.db.lock_wait_ms`; `bd.issue.count`
+(gauge by `status`); `bd.ai.input_tokens`, `bd.ai.output_tokens`,
+`bd.ai.request.duration`.
 
 Spans (exported only with `OTEL_TRACES_EXPORTER=console` in the recommended
 stack): `bd.command.<name>` (attributes `bd.command`, `bd.version`, `bd.args`,
 `bd.actor`), `dolt.exec|query|query_row`, `dolt.commit|push|pull|merge`,
-`ephemeral.count|nuke`, `hook.exec` (with truncated `hook.stdout`/`hook.stderr`
-events), `tracker.sync|pull|push`, `anthropic.messages.new`.
+`hook.exec` (with `hook.stdout`/`hook.stderr` events carrying byte counts
+only), `tracker.sync|pull|push`, `anthropic.messages.new`.
 
 Legacy `BD_OTEL_METRICS_URL` / `BD_OTEL_LOGS_URL` / `BD_OTEL_STDOUT` still work,
 activate telemetry on their own, win over a pre-existing `OTEL_*` value, and
@@ -512,13 +534,15 @@ Use it for automation state, not for tracked work — work belongs in beads.
 ## 11. Scripting checklist
 
 - `--json` for every read you parse; never grep human output.
-- Capture IDs with `bd q` or `bd create --silent` / `--json`.
+- Capture IDs with `bd q` or `bd create --silent` / `--json`. `bd q` takes only
+  `-p`, `-t`, `-l`, `--parent` and sets no `owner`/`created_by`; use `bd create`
+  when the bead needs a description.
 - `bd batch` (or `--dolt-auto-commit batch` + `bd dolt commit`) for many writes.
 - `BD_NON_INTERACTIVE=1` in CI (also implied by no TTY or `CI=true`).
 - `--dry-run` exists on nearly every destructive command — use it first.
 - Check exit codes: JSON-mode errors exit 1, and `bd config drift` exits 1 on
-  drift. (`bd sync`'s richer 0–4 contract lands with `bd sync` itself, which is
-  not in 1.2.2.)
+  drift. `bd sync` exits 0 synced, 1 error, 2 merge conflict (halted, nothing
+  pushed), 3 retries exhausted (transient), 4 stuck dirty working set.
 - Embedded mode needs no server, which makes it the right choice in CI.
 - Pin behaviour to a version: `bd version`, and read `bd info --whats-new`
   after upgrades.

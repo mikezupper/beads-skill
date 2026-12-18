@@ -46,7 +46,7 @@ bd link bd-2 bd-1                       # shorthand for dep add, --type blocks
 |---|---|
 | `blocks` | Hard ordering; the blocker must close first |
 | `parent-child` | Epic hierarchy; a blocked parent blocks its children (children are parallel to each other by default) |
-| `conditional-blocks` | The dependent runs only if the other side **failed** — error-handling paths |
+| `conditional-blocks` | Meant for run-on-failure paths, but readiness treats it like `blocks`: the dependent unblocks on **any** close — check the blocker's `close_reason` yourself |
 | `waits-for` | Waits for all (or any) of another bead's dynamically created children — fan-in |
 
 **Non-blocking (graph annotations):**
@@ -65,11 +65,12 @@ bd link bd-2 bd-1                       # shorthand for dep add, --type blocks
 ```bash
 bd dep add bd-42 bd-41 --type tracks
 bd create "Found race in auth" --deps discovered-from:bd-abc
-bd create "Task" --deps "discovered-from:bd-20,blocks:bd-15"   # multiple at create time
+bd create "Task" --deps "discovered-from:bd-20,blocked-by:bd-15"   # multiple at create time
 ```
 
-`--deps` on `bd create` takes `type:id` pairs (or a bare `id`, meaning
-`blocks`), comma-separated.
+`--deps` on `bd create` takes comma-separated `type:id` pairs. A bare `id`,
+`depends-on:id`, and `blocked-by:id` all mean the new bead needs `id`;
+`blocks:id` **reverses** direction (`id` then needs the new bead).
 
 ---
 
@@ -111,7 +112,8 @@ bd ready --mol bd-molecule          # only steps inside a molecule
 bd ready --gated                    # molecules whose gate just closed
 bd ready --sort priority|hybrid|oldest
 bd ready --limit 0                  # unlimited (default 100)
-bd ready --include-deferred --include-ephemeral
+bd ready --include-deferred --include-ephemeral   # future defer_until (not status=deferred); wisps
+bd ready --json --brief             # drop free-text fields (description, notes, …)
 bd ready --metadata-field team=platform
 bd ready --has-metadata-key execution_agent_type
 ```
@@ -133,8 +135,8 @@ Machine-readable form:
 
 ```bash
 bd ready --explain --json | jq '.blocked[0]'
-# {"id":"bd-3","title":"Add authentication",
-#  "blocked_by":[{"id":"bd-2","title":"Create API","status":"open"}]}
+# {"id":"bd-3","title":"Add authentication","blocked_by_count":1,
+#  "blocked_by":[{"id":"bd-2","title":"Create API","status":"open","priority":2}], …}
 ```
 
 ### "`bd ready` shows nothing but I have open issues"
@@ -162,7 +164,8 @@ work or surfaces blocked work.
 ```bash
 bd blocked                      # every blocked bead + its blockers
 bd blocked --parent bd-epic     # scoped to an epic's descendants
-bd blocked --json               # adds blocked_by_count and blocked_by[]
+bd blocked --json               # adds blocked_by_count and blocked_by[] (ID strings)
+printf '%s\n' bd-1 bd-2 | bd blocked --flags --json   # [{"id","is_blocked"}] per ID on stdin
 ```
 
 Run it after every close — it is how you learn what you just unblocked.
@@ -180,13 +183,12 @@ bd dep tree <id> --direction both
 bd dep tree <id> --status open
 bd dep tree <id> --max-depth 3         # default 50
 bd dep tree <id> --format mermaid
-bd dep tree <id> --show-all-paths      # no dedup on diamond dependencies
 
 # Flat lists
 bd dep list <id>                       # dependencies (down)
 bd dep list <id> --direction up        # dependents
 bd dep list <id> --type tracks
-bd dep list a b c --json               # batch; flat array across all IDs
+bd dep list a b c --json               # batch; flat array of edge records (issue_id, depends_on_id, type)
 
 # Graphs
 bd graph <id>                          # terminal DAG (default)
@@ -294,7 +296,7 @@ C=$(bd create "Integration tests" -p 1 --parent "$EPIC" -d "…" --silent)
 bd dep add "$B" "$A"
 bd dep add "$C" "$B"
 
-bd dep tree "$EPIC"
+bd dep tree "$EPIC" --direction up     # children hang off the epic as dependents
 bd ready --parent "$EPIC"
 ```
 
@@ -312,7 +314,8 @@ bd swarm validate <epic>           # check the DAG is swarm-ready
 
 **Closing the last child does not close the epic.** Epics stay open as
 close-eligible work until something closes them; `bd epic close-eligible` is
-the sweep. `bd mol stale` finds the same condition for molecules.
+the sweep. The reverse is guarded: `bd close` refuses a bead with open
+children (or a live blocker) unless `--force`. `bd mol stale` finds the same condition for molecules.
 
 ---
 

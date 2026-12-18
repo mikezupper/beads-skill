@@ -40,17 +40,17 @@ are omitted when empty.
 | `priority` | int | 0 critical … 4 backlog; default 2 |
 | `issue_type` | string | see §3; default `task` |
 | `assignee` | string | Free-text agent/user name; there is no agent registry |
-| `owner` | string | Set from identity at create time |
+| `owner` | string | Set from identity by `bd create`; `bd q` leaves `owner` and `created_by` empty |
 | `estimated_minutes` | int | `-e/--estimate` |
-| `created_at` / `updated_at` | RFC3339 | `updated_at` is touched by *every* mutation |
+| `created_at` / `updated_at` | RFC3339 | `updated_at` moves on field updates, not on label, comment, or dependency changes |
 | `created_by` | string | Actor (see `09-configuration.md` for resolution order) |
 | `closed_at` / `close_reason` | RFC3339 / string | Set on close |
 | `external_ref` | string | `gh-9`, `jira-ABC`, a Linear URL, … |
 | `metadata` | JSON | Arbitrary extension data; see §8 |
 | `labels` | []string | See §7 |
 | `dependencies` | []Dependency | See `03-dependencies-and-ready.md` |
-| `comments` | []Comment | Only streamed with `--include-comments` |
-| `revision` | int | Optimistic-concurrency token, always present in `bd show --json` |
+| `comments` | []Comment | Always inlined by `bd export`; `bd show`/`bd list --json` need `--include-comments` |
+| `revision` | string | Optimistic-concurrency token (decimal string, may be negative); always present in `bd show --json`, never in exports |
 
 Workflow-layer field groups also exist: scheduling (`due_at`, `defer_until`),
 claim leasing (`lease_expires_at`, `heartbeat_at`), gates (`await_type`,
@@ -65,7 +65,7 @@ team-specific data in `metadata` rather than asking for new first-class fields.
 
 ## 3. Issue types
 
-`bd types` prints the live list. On 1.2.2 the built-ins are:
+`bd types` prints the live list. On 1.4.0 the built-ins are:
 
 | Type | Use |
 |---|---|
@@ -80,10 +80,12 @@ team-specific data in `metadata` rather than asking for new first-class fields.
 | `milestone` | Marks completion of a set; contains no work itself |
 
 Aliases accepted by `--type`: `enhancement`/`feat` → `feature`, `dec`/`adr` →
-`decision`, `mr` → `merge-request`, `mol` → `molecule` (filters).
+`decision`, `mr` → `merge-request`, `mol` → `molecule` (filters; `mr` only
+resolves once `merge-request` is a configured custom type).
 
-Additional types (`agent`, `role`, `event`, `message`, …) require
-`bd config set types.custom "agent,role,event"`. `types.infra` routes named
+`message`, `molecule`, `gate`, and `event` are built-in system types, created
+by bd commands. Additional types (`agent`, `role`, …) require
+`bd config set types.custom "agent,role"`. `types.infra` routes named
 types into the ephemeral wisps table instead of the versioned issues table.
 
 Some types are structural rather than work: `gate` (async wait — see
@@ -120,7 +122,7 @@ roadmap idiom is `bd list --priority-max 1 --json` (everything P0–P1).
 | `blocked` | wip | no | yes |
 | `deferred` | frozen | no | yes (with `--deferred` to isolate) |
 | `closed` | done | no | no |
-| `pinned` | frozen | no | no by default (`--pinned` / `--no-pinned`) |
+| `pinned` | frozen | no | no by default (`--status pinned` or `--all`) |
 | `hooked` | wip | no | yes |
 
 Custom statuses supplement the built-ins and carry an optional category:
@@ -130,6 +132,8 @@ bd config set status.custom "in_review:active,qa_testing:wip,on_hold:frozen,arch
 ```
 
 A custom status with no category is valid but excluded from `bd ready`.
+Custom `:frozen` and `:done` statuses are hidden from default `bd list`.
+`--pinned` / `--no-pinned` filter a separate pinned flag, not `status=pinned`.
 
 Important: a bead blocked by an open dependency keeps `status=open` — the
 dependency-blocked state is *computed*, not stored. `bd query "status=blocked"`
@@ -139,13 +143,17 @@ will not find it; `bd blocked` will. The denormalized `is_blocked` flag backs
 Transitions:
 
 ```bash
-bd update <id> --claim              # → in_progress, assignee = you (atomic)
+bd update <id> --claim              # → in_progress, assignee = you (atomic); arms a 5-minute lease
+bd heartbeat <id>                   # keep the lease alive (bd unclaim releases, bd reclaim reaps stale)
 bd update <id> --status in_progress
 bd defer <id> --until "next monday" --reason "waiting on API access"
 bd undefer <id>
 bd close <id> --reason "..."
 bd reopen <id> --reason "regressed"
 ```
+
+`bd close` refuses a bead with open children or a live blocker; `--force`
+overrides. `--status open` does not clear the assignee — use `bd unclaim`.
 
 ---
 
@@ -170,20 +178,21 @@ probability under a threshold:
 On collision, generation retries at base length, +1, +2 with ten nonces each.
 Actively pruning closed beads keeps IDs short over time.
 
-> Upstream's `core-concepts/hash-ids.md` says the minimum is 4; the shipping
-> 1.2.2 binary and the configuration reference both use 3. Trust the binary.
+> Upstream's `core-concepts/hash-ids.md` says the default length is 4; the
+> shipping 1.4.0 binary and the configuration reference both use 3. Trust the
+> binary.
 
 ### Hierarchical (child) IDs
 
-`--parent` produces `parent.1`, `parent.2`, … up to `hierarchy.max-depth`
-(default 3 levels).
+`--parent` produces `parent.1`, `parent.2`, …. A `hierarchy.max-depth` key
+exists (default 3) but 1.4.0 does not enforce it on `bd create --parent`.
 
 ```bash
 EPIC=$(bd create "Auth System" -t epic -p 1 -d "…" --silent)   # bd-a3f8e9
 bd create "Design login UI"   -p 1 --parent "$EPIC"   # bd-a3f8e9.1
 bd create "Backend validation" -p 1 --parent "$EPIC"  # bd-a3f8e9.2
 bd children "$EPIC"                                    # includes closed
-bd dep tree "$EPIC"
+bd dep tree "$EPIC" --direction up                     # default (down) shows only the epic
 ```
 
 Children **inherit the parent's labels** by default. If the epic carries a
@@ -200,6 +209,8 @@ recreate the parent or close the orphans afterwards. Prevent it with
 bd config set issue_id_mode counter   # bd-1, bd-2, ...
 bd config set issue_id_mode hash      # back to default
 ```
+
+(Both print a harmless "not a recognized config key" warning; the mode applies.)
 
 Per-prefix counters, seeded from the highest existing numeric ID, atomic within
 a Dolt session. Human-friendly, but counters diverge across parallel branches —
@@ -246,7 +257,8 @@ bd list --no-labels
 ```
 
 Labels are **case-sensitive** (`Backend` ≠ `backend`) and are not shown in
-human `bd list` output — use `--json`, `bd show`, or `bd label list`.
+the default (tree) `bd list` output — use `bd list --flat`, `--json`,
+`bd show`, or `bd label list`.
 
 ### Conventions worth adopting
 
@@ -301,6 +313,8 @@ bd show <id> --json | jq '.[0] | {id,title,metadata,description,notes}'
 
 Reserved key prefixes: `bd:` (beads internal) and `_` (private). Prefer
 namespaced keys for integrations (`{"example_tracker": {...}}`).
+`--set-metadata` keys must match `^[a-zA-Z_][a-zA-Z0-9_./]*$`, so a `bd:` key
+can only arrive through `--metadata` JSON.
 
 ### Agent execution hints (a convention, not a schema)
 
@@ -328,8 +342,8 @@ Beyond dependencies, beads supports knowledge-graph edges. None of these affect
 | Link | Created by | Effect |
 |---|---|---|
 | `relates-to` | `bd dep relate <a> <b>` | Bidirectional "see also"; remove with `bd dep unrelate` |
-| `duplicates` | `bd duplicate <dup> --of <canonical>` | Closes the duplicate, records `duplicate_of` |
-| `supersedes` | `bd supersede <old> --with <new>` | Closes the old bead, records `superseded_by` |
+| `duplicates` | `bd duplicate <dup> --of <canonical>` | Closes the duplicate, adds a `duplicates` edge to the canonical |
+| `supersedes` | `bd supersede <old> --with <new>` | Closes the old bead, adds a `supersedes` edge to the replacement |
 | `replies-to` | mail/orchestrator, or `bd dep add <new> <orig> --type replies-to` | Threading; view with `bd show <id> --thread` |
 
 Bulk duplicate handling:
@@ -359,8 +373,12 @@ bd undefer <id>
 bd list --overdue
 bd list --due-before "+3d"
 bd list --deferred
-bd ready --include-deferred            # override the hide
+bd ready --include-deferred            # lifts only the defer_until time filter
 ```
+
+`bd defer` and `--defer` set `status=deferred`, which `--include-deferred` does
+not lift; the bead returns to `open` by itself once `defer_until` passes. Use
+`bd list --deferred` to see deferred beads and `bd undefer` to release one.
 
 Date formats: relative (`+6h`, `+1d`, `+2w`), natural language (`tomorrow`,
 `next monday`, `in 3 days`), or absolute (`2026-01-15`, RFC3339).

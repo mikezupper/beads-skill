@@ -17,7 +17,7 @@ body:
     attributes:
       label: bd version
       description: Output of `bd version`
-      placeholder: "bd version 1.2.2 (6c124203e: HEAD@6c124203e771)"
+      placeholder: "bd version 1.4.0 (98652e20e: HEAD@98652e20e06d)"
     validations:
       required: true
 
